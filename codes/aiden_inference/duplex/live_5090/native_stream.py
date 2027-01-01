@@ -164,7 +164,12 @@ def make_envelope(name: str, args: dict, result: dict) -> str:
                 payload[k] = result[k]
     if name == 'calculate' and result.get('result') is not None:
         payload['value'] = result['result']
-    for k in ('source_1', 'excerpt_1', 'source_2', 'excerpt_2'):
+    # The thinker reads 2 tokens per 80 ms tick. Answer plus both excerpts was 289 tokens,
+    # almost 12 s before it could reply. The page still shows the full result; the thinker
+    # gets the answer and its first source, and the excerpts only if there is no answer.
+    extras = (('source_1',) if payload.get('answer')
+              else ('source_1', 'excerpt_1', 'source_2', 'excerpt_2'))
+    for k in extras:
         if result.get(k):
             payload[k] = str(result[k])[:220]
     for k in ('query',):
@@ -867,7 +872,9 @@ class NativeConnection:
         # 2) Native duplex fc_dec gets first refusal on ordinary tool calls.
         # Give its tool tick/FC decoder time to arrive before falling back to
         # the LoRA-off XML router, otherwise the fallback would steal the turn.
-        if q is None:
+        # A worker without tool heads (the 2B one) says so; waiting for it only adds delay.
+        native_tools = (getattr(self.demo.stream, 'info', None) or {}).get('native_tools', True)
+        if q is None and native_tools:
             await asyncio.sleep(0.9)
             if stale() or self.turn_tool_done or \
                     (time.monotonic() - self.last_tool_at < 2.0):
@@ -1130,18 +1137,22 @@ class NativeConnection:
             await self.send('user_partial', epoch=self.epoch, rev=self.asr_rev, text='')
             # Cancel the audio epoch that was actually being played. Using the
             # new epoch here would make the browser blacklist the next reply.
-            await self.send('cancel', epoch=old_epoch, reason='Stop button')
+            await self.send('cancel', epoch=old_epoch, reason=data.get('reason') or 'Stop button')
             await self.send('state', state='listening')
         elif kind == 'text':
             text = str(data.get('text') or '')[:1500].strip()
             if not text:
                 return
+            if self.streaming or getattr(self, 'active_response_id', None) is not None:
+                # A typed message is an interruption, but the thinker only reacts to voice
+                # activity and would talk on. Stop the current reply first.
+                await self.message({'type': 'stop', 'reason': 'typed message'})
             self.asr_rev += 1
             self.in_utt = False
             self.pcm.clear()
             self._clear_transcripts()
             self.partial_task = None
-            self.demo.stream.send({'op': 'text', 'text': text})
+            self.demo.stream.send({'op': 'text', 'text': text, 'rev': self.asr_rev})
             self.flat_history.append({'role': 'user', 'content': text})
             if len(self.flat_history) > 80:
                 del self.flat_history[:-80]
@@ -1192,15 +1203,16 @@ class NativeDemo(LS.Demo):
         inp_ok = bool(self.input and self.input.reader and not self.input.reader.done())
         st_ok = bool(self.stream and self.stream.ready.is_set() and not self.stream.dead)
         ready = inp_ok and st_ok
+        info = (self.stream.info if self.stream else None) or {}
         payload = {'ready': ready, 'engine': 'native-duplex',
+                   'speech': info.get('speech'), 'lora': info.get('lora'),
                    'dropped_audio': getattr(self.stream, 'dropped_audio', 0),
                    'control_overflow': getattr(self.stream, 'out_control_overflow', 0),
                    'inbound_audio_dropped': getattr(getattr(self.stream, 'queue', None), 'dropped_audio', 0),
                    'inbound_partial_dropped': getattr(getattr(self.stream, 'queue', None), 'dropped_partial', 0),
                    'inbound_control_overflow': getattr(getattr(self.stream, 'queue', None), 'control_overflow', 0)}
         if not self.public_origin:
-            payload.update(ckpt=self.ckpt,
-                           duplex_ckpt=getattr(self, 'duplex_ckpt', None),
+            payload.update(duplex_ckpt=getattr(self, 'duplex_ckpt', None),
                            bridge_ckpt=getattr(self, 'bridge_ckpt', None),
                            worker_model=getattr(self, 'worker_model', None),
                            stream_step=(self.stream.info.get('step') if self.stream else None),

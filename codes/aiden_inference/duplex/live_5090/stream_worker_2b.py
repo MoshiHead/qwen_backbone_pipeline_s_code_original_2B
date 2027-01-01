@@ -1,4 +1,11 @@
-"""2B 80 ms duplex-only worker: Qwen3.5-2B thinker + 2B PrimeCV2BridgeV3 + CosyVoice2.
+"""2B 80 ms duplex-only worker: Qwen3.5-2B thinker; speech runs in speech_worker.py.
+
+Two voices can speak the thinker's reply (AIDEN_SPEECH_BACKEND):
+  qwen3tts    the thinker's text, spoken by Qwen3-TTS "Aiden" (bridge not loaded)
+  cosyvoice2  PrimeCV2BridgeV3 tokens, spoken by CosyVoice2 (the original path)
+Either way the audio comes back through Mimi so the thinker hears itself.
+
+Original notes (4B, 160 ms) follow.
 
 One Qwen3.5-4B checkpoint (s37_bargefeat/ckpt_step300.pt) owns floor, action,
 public text tokens and 2560-d hidden states.  `PrimeCV2BridgeV3` turns the per-tick
@@ -35,7 +42,7 @@ import base64
 import json
 import math
 import os
-import queue
+import re
 import sys
 import threading
 import time
@@ -48,23 +55,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from rt_sync import FairLock
+from speech_client import SpeechClient, TextChunker
 from transcript_stream import ASRTokenQueue, words_text
-
-# CosyVoice2 hIFT emits peak ~1.069 at the current Aiden prompt; hard-clamping
-# that at -1..1 added distortion.  Apply a fixed calibration gain derived from
-# the measured raw peak (0.84 -> peak ~0.90) and only soft-limit the rare
-# excursions above the ceiling.  Override with CV2_STREAM_GAIN if needed.
-CV2_STREAM_GAIN = float(os.environ.get('CV2_STREAM_GAIN', '0.84'))
-CV2_STREAM_CEILING = float(os.environ.get('CV2_STREAM_CEILING', '0.95'))
-
-
-def calibrate_stream_audio(raw):
-    y = np.asarray(raw, dtype=np.float32) * CV2_STREAM_GAIN
-    if y.size:
-        peak = float(np.max(np.abs(y)))
-        if peak > CV2_STREAM_CEILING:
-            y = (CV2_STREAM_CEILING * np.tanh(y / CV2_STREAM_CEILING)).astype(np.float32)
-    return y
 
 # Moshi's CUDA-graph wrapper fixes the first streamed encoder shape; in live
 # speech we encode 2-frame user ticks and 4-12 frame talker chunks, so disable
@@ -95,15 +88,6 @@ from talker_cv2_bridge_v3_5090 import (  # noqa: E402
     FULL_TOK_PATH,
     PrimeCV2BridgeV3,
 )
-from talker_cv2_stream_audit_5090 import (  # noqa: E402
-    MEL_CACHE_LEN,
-    PRE_LOOKAHEAD,
-    SOURCE_CACHE_LEN,
-    fade_in_out,
-    flow_step,
-    load_cosy2,
-)
-
 RATE = 24000
 FRAME = 1920                 # 80 ms @ 24 kHz
 TICK = 1                     # 80 ms tick (2B duplex-only profile)
@@ -111,6 +95,7 @@ TICK_S = TICK * FRAME / RATE
 BLANK_TIMEOUT = 16           # 1.28 s at 80 ms (wall-clock match to 8x160 ms)
 SILENT_TIMEOUT = 16
 TOOL_TOKENS_PER_TICK = 2
+WIRE_CHUNK = int(0.48 * RATE)   # audio is sent to the browser in pieces of at most 480 ms
 BRIDGE_MACRO_TICKS = 2       # 2B bridge was trained at 160 ms (4 CV2 tokens/tick)
 MAX_FLOOR_NAME = {v: k for k, v in S21.NAME_ID.items()}
 FLOORS = ['LISTEN', 'RESPOND', 'CONTINUE', 'YIELD', 'BACKCHANNEL']
@@ -135,100 +120,32 @@ def resample_pcm(x: np.ndarray, out_rate: int, in_rate: int) -> np.ndarray:
         return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
 
 
+_PIECES: dict[int, str] = {}
+
+
 def dedup_text(ids: list[int], tok) -> str:
-    """Decode committed speech tokens without collapsing legitimate repeats.
+    """Decode committed speech tokens; repeats are decoded exactly as emitted.
 
-    The former consecutive-ID deduplicator removed valid spoken repetitions
-    (for example "very very good"). Repeats are now decoded exactly as emitted.
+    The thinker writes no separate space token, so a number or a new sentence sticks to
+    the word before it ("at15 degrees", "per hourIt is"). The space is put back here,
+    for the page and for the voice.
     """
-    out = [int(v) for v in ids if 0 <= int(v) < SPECIAL_TOK_START]
-    return tok.decode(out, skip_special_tokens=True).strip()
-
-
-class CV2Streamer:
-    """Incremental CosyVoice2 chunked streaming matching talker_cv2_stream_audit.stream_synth.
-
-    Tokens arrive 4 at a time (160 ms ticks).  A chunk of `hop_tok` tokens is
-    emitted once `hop_tok + PRE_LOOKAHEAD` tokens are available.  The sliding
-    50-token context and hIFT source/mel/speech caches make latency flat.
-    """
-
-    def __init__(self, flow, hift, ptok, pmel, spk,
-                 hop_tok: int = 12, n_timesteps: int = 4, ctx_toks: int = 50):
-        self.flow, self.hift = flow, hift
-        self.ptok, self.pmel, self.spk = ptok, pmel, spk
-        self.hop = int(hop_tok)
-        self.steps = int(n_timesteps)
-        self.ctx = int(ctx_toks)
-        self.window = np.hamming(2 * SOURCE_CACHE_LEN)
-        self.tokens: list[int] = []
-        self.emitted = 0
-        self.hift_cache = None
-
-    def reset(self):
-        self.tokens.clear()
-        self.emitted = 0
-        self.hift_cache = None
-
-    @torch.no_grad()
-    def _synth_chunk(self, finalize: bool = False):
-        """Emit one synthesized chunk; the final call drains all buffered tokens."""
-        emitted = self.emitted
-        n_tokens = len(self.tokens)
-        end_tok = n_tokens if finalize else emitted + self.hop + PRE_LOOKAHEAD
-        win_start = max(0, emitted - self.ctx) if self.ctx > 0 else 0
-        tok_seg = torch.tensor([self.tokens[win_start:end_tok]], dtype=torch.int32, device='cuda')
-        local_off = emitted - win_start
-        noise_off = win_start * self.flow.token_mel_ratio
-        mel = flow_step(
-            self.flow, self.ptok, self.pmel, self.spk, tok_seg,
-            n_timesteps=self.steps, streaming=True, finalize=finalize,
-            noise_offset_mel=noise_off,
-        )
-        new_mel = mel[:, :, local_off * self.flow.token_mel_ratio:]
-        if not finalize:
-            new_mel = new_mel[:, :, :self.hop * self.flow.token_mel_ratio]
-        if self.hift_cache is not None:
-            cat_mel = torch.concat([self.hift_cache['mel'], new_mel], dim=2)
-            cache_src = self.hift_cache['source']
-        else:
-            cat_mel = new_mel
-            cache_src = torch.zeros(1, 1, 0, device=new_mel.device, dtype=new_mel.dtype)
-        wav, src = self.hift.inference(speech_feat=cat_mel, cache_source=cache_src)
-        if self.hift_cache is not None:
-            wav = fade_in_out(wav, self.hift_cache['speech'], self.window)
-        if finalize:
-            emit = wav
-        else:
-            emit = wav[:, :-SOURCE_CACHE_LEN]
-            self.hift_cache = {
-                'mel': cat_mel[:, :, -MEL_CACHE_LEN:],
-                'source': src[:, :, -SOURCE_CACHE_LEN:],
-                'speech': wav[:, -SOURCE_CACHE_LEN:],
-            }
-            self.emitted += self.hop
-        out = calibrate_stream_audio(emit.squeeze().float().cpu().numpy())
-        if out.ndim == 0:
-            out = out[None]
-        return out
-
-    @torch.no_grad()
-    def feed(self, new_tokens: list[int]) -> list[np.ndarray]:
-        self.tokens.extend(int(x) for x in new_tokens)
-        outs = []
-        while len(self.tokens) - self.emitted >= self.hop + PRE_LOOKAHEAD:
-            outs.append(self._synth_chunk(finalize=False))
-        return outs
-
-    @torch.no_grad()
-    def flush(self) -> list[np.ndarray]:
-        """Synthesize and emit the buffered tail on natural turn completion."""
-        if len(self.tokens) <= self.emitted:
-            self.reset()
-            return []
-        out = self._synth_chunk(finalize=True)
-        self.reset()
-        return [out]
+    groups: list[list[int]] = [[]]
+    prev = ''
+    for v in ids:
+        v = int(v)
+        if not 0 <= v < SPECIAL_TOK_START:
+            continue
+        piece = _PIECES.get(v)
+        if piece is None:
+            piece = _PIECES[v] = tok.decode([v], skip_special_tokens=True)
+        number = prev[-1:].isalpha() and piece[:1].isdigit()
+        sentence = prev[-1:].islower() and piece[:1].isupper() and (piece[1:2].islower() or len(piece) == 1)
+        if number or sentence:
+            groups.append([])
+        groups[-1].append(v)
+        prev = piece
+    return ' '.join(tok.decode(g, skip_special_tokens=True) for g in groups).strip()
 
 
 class StreamRuntime:
@@ -238,7 +155,8 @@ class StreamRuntime:
                  tick_s: float = TICK_S, respond_thr: float = 0.28,
                  verbose: bool = True, asr_tokens_per_tick: int = 2,
                  model_path: str = DEFAULT_MODEL, tok_table_path: str = '',
-                 prefix_npy: str = ''):
+                 prefix_npy: str = '', speech_backend: str = 'cosyvoice2',
+                 speech_python: str = ''):
         t0 = time.time()
         self._real_stdout = sys.stdout
         sys.stdout = sys.stderr          # keep JSONL stdout clean during model loads
@@ -247,7 +165,23 @@ class StreamRuntime:
         self.verbose = verbose
         self.asr_tokens_per_tick = max(1, int(asr_tokens_per_tick))
         self.out_lock = threading.Lock()
-        self.gpu_lock = threading.RLock()
+        # Ticks, Stop, reset and tool routing share the thinker, in arrival order.
+        self.gpu_lock = FairLock()
+        # Guards everything the speech reader thread touches. Order: gpu_lock, sp_lock.
+        self.sp_lock = threading.RLock()
+        self.lora_on = [True]
+        self.stats = deque(maxlen=1500)      # tick times, 2 minutes
+        self.late_ticks = self.user_dropped = 0
+        self.no_adjacent_repeats = os.environ.get('AIDEN_ADJACENT_REPEATS', 'block') != 'allow'
+        if speech_backend not in ('qwen3tts', 'cosyvoice2'):
+            raise ValueError(f'unknown speech backend {speech_backend!r}')
+        self.speech_backend = speech_backend
+        self.feedback_policy = os.environ.get('AIDEN_FEEDBACK_POLICY', '') or (
+            'activity' if speech_backend == 'qwen3tts' else 'sound')
+        # Started first: it loads in parallel with the thinker.
+        self.synth_gen = 0
+        self.speech = SpeechClient(speech_backend, speech_python or sys.executable,
+                                   self._on_speech)
         self.stop_flag = threading.Event()
         # Incremented in stdin immediately on Stop so an active route burst can
         # abort between decode tokens without waiting for gpu_lock first.
@@ -275,7 +209,7 @@ class StreamRuntime:
         self.personality = ''
         self.prefix_ids = []
         if prefix_npy and os.path.exists(prefix_npy):
-            self.prefix_ids = [int(x) for x in np.load(prefix_npy).reshape(-1)]
+            self.prefix_ids = self._with_date([int(x) for x in np.load(prefix_npy).reshape(-1)])
             print(f'[stream-2b] prefix loaded from {prefix_npy} n={len(self.prefix_ids)}',
                   file=sys.stderr, flush=True)
         else:
@@ -301,6 +235,7 @@ class StreamRuntime:
         model, tk, fusion, heads, d_model = S21.make_model('both', C, model_path=self.model_path)
         fusion.no_type_shift = True
         S22.apply_lora(model, lora_layers, lora_r, lora_alpha)
+        self._lora_scale = lora_alpha / lora_r
         heads['resp_ctrl'] = S34.make_resp_head(d_model)
         heads.pop('action', None)
         heads.pop('name', None)
@@ -317,37 +252,15 @@ class StreamRuntime:
         model.eval(); fusion.eval()
         for h in heads.values():
             h.eval()
+        self.lora_report = self._merge_lora()
         print(f'[stream-2b] thinker loaded step={ck.get("step")} d={d_model} lora_r={lora_r} prefix={len(self.prefix_ids)}',
               file=sys.stderr, flush=True)
 
-        # ---------------- bridge v3 + CosyVoice2 ---------------------------
-        bck = torch.load(bridge_ckpt, map_location='cuda')
-        ba = bck.get('args', {}) if isinstance(bck, dict) else {}
-        tok_pt = tok_table_path or (DEFAULT_TOK_TABLE_2048 if d_model == 2048 else FULL_TOK_PATH)
-        tok_info = torch.load(tok_pt, map_location='cpu')
-        tok_table = tok_info['emb']
-        if int(tok_table.shape[1]) != d_model:
-            raise RuntimeError(f'bridge token table dim {tuple(tok_table.shape)} != model dim {d_model}')
-        self.bridge = PrimeCV2BridgeV3(
-            d=ba.get('d', 512), n_layers=ba.get('layers', 6),
-            depth_layers=ba.get('depth_layers', 4), nhead=ba.get('nhead', 8),
-            d_ff=ba.get('d', 512) * 4, d_hid_in=d_model,
-            tok_table=tok_table, C=C,
-        ).cuda().eval()
-        missing, unexpected = self.bridge.load_state_dict(bck['model'], strict=False)
-        bad_missing = [k for k in missing if k != 'qwen_tok_table']
-        if bad_missing or unexpected:
-            raise RuntimeError(f'bridge checkpoint mismatch: missing={bad_missing[:6]} unexpected={unexpected[:6]}')
-        self._extend_bridge_rope(8192)
-        self.bridge_ckpt = bridge_ckpt
-        print(f'[stream] bridge loaded step={bck.get("step")} d_hid={d_model} tok_table={tok_pt} hop={hop_tok} steps={n_timesteps}',
-              file=sys.stderr, flush=True)
-
-        self.flow, self.hift, self.ptok, self.pmel, self.spk = load_cosy2()
-        self.streamer = CV2Streamer(
-            self.flow, self.hift, self.ptok, self.pmel, self.spk,
-            hop_tok=hop_tok, n_timesteps=n_timesteps, ctx_toks=ctx_toks)
-        print('[stream] CosyVoice2 loaded', file=sys.stderr, flush=True)
+        # ---------------- voice --------------------------------------------
+        self.bridge = None
+        if self.speech_backend == 'cosyvoice2':
+            self._load_bridge(bridge_ckpt, tok_table_path, d_model, C)
+        self.chunker = TextChunker()
 
         # ---------------- Mimi encoders ------------------------------------
         def _load_mimi(nb=8):
@@ -362,34 +275,127 @@ class StreamRuntime:
             m.set_num_codebooks(nb)
             m.eval()
             return m
-        self.mimi_user = _load_mimi(8)
-        self.mimi_agent = _load_mimi(8)
-        self.silence_user_codes = self._encode_silence(self.mimi_user)
-        self.silence_agent_codes = self._encode_silence(self.mimi_agent)
-        self._enc_user_ctx = self.mimi_user.streaming(1)
-        self._enc_user_ctx.__enter__()
-        self.mimi_user.reset_streaming()
-        self._enc_agent_ctx = self.mimi_agent.streaming(1)
-        self._enc_agent_ctx.__enter__()
-        self.mimi_agent.reset_streaming()
+        # One encoder with two rows: what the user says and what Aiden's speaker plays.
+        # Both advance every tick, so Aiden's own voice is encoded continuously
+        # (silence included), as in the training recordings, for the cost of one call.
+        self.mimi = _load_mimi(8)
+        self._mimi_ctx = self.mimi.streaming(2)
+        self._mimi_ctx.__enter__()
+        self.mimi.reset_streaming()
         print('[stream] Mimi encoders loaded', file=sys.stderr, flush=True)
 
         # ---------------- streaming state ----------------------------------
-        self._synth_started = False
-        self.synth_q = queue.Queue()
-        self.synth_gen = 0
         self.response_seq = 0
-        self.synth_thread = None
+        self.outstanding = {}            # response id -> True until its last audio arrived
+        self.deferred = deque()          # events of later responses, held back in order
         self._reset_state()
-        self._synth_started = True
-        self.synth_thread = threading.Thread(target=self._synth_loop, daemon=True)
-        self.synth_thread.start()
+        self._warm_up()
+        self.speech.wait_ready(float(os.environ.get('AIDEN_SPEECH_START_S', '240')))
         self.ready = True
         self.load_s = time.time() - t0
         print(f'[stream] READY load_s={self.load_s:.1f}', file=sys.stderr, flush=True)
         sys.stdout = self._real_stdout
         self.emit({'op': 'ready', 'step': ck.get('step'),
-                   'load_s': round(self.load_s, 1), 'profile': '2b_80ms'})
+                   'load_s': round(self.load_s, 1), 'profile': '2b_80ms',
+                   'native_tools': False, 'speech': self.speech.info,
+                   'lora': self.lora_report})
+
+    def _load_bridge(self, bridge_ckpt, tok_table_path, d_model, C):
+        bck = torch.load(bridge_ckpt, map_location='cuda')
+        ba = bck.get('args', {}) if isinstance(bck, dict) else {}
+        tok_pt = tok_table_path or (DEFAULT_TOK_TABLE_2048 if d_model == 2048 else FULL_TOK_PATH)
+        tok_table = torch.load(tok_pt, map_location='cpu')['emb']
+        if int(tok_table.shape[1]) != d_model:
+            raise RuntimeError(f'bridge token table dim {tuple(tok_table.shape)} != model dim {d_model}')
+        self.bridge = PrimeCV2BridgeV3(
+            d=ba.get('d', 512), n_layers=ba.get('layers', 6),
+            depth_layers=ba.get('depth_layers', 4), nhead=ba.get('nhead', 8),
+            d_ff=ba.get('d', 512) * 4, d_hid_in=d_model,
+            tok_table=tok_table, C=C,
+        ).cuda().eval()
+        missing, unexpected = self.bridge.load_state_dict(bck['model'], strict=False)
+        bad_missing = [k for k in missing if k != 'qwen_tok_table']
+        if bad_missing or unexpected:
+            raise RuntimeError(f'bridge checkpoint mismatch: missing={bad_missing[:6]} unexpected={unexpected[:6]}')
+        self._extend_bridge_rope(8192)
+        print(f'[stream] bridge loaded step={bck.get("step")} d_hid={d_model} tok_table={tok_pt}',
+              file=sys.stderr, flush=True)
+
+    def _with_date(self, ids):
+        """The stored prompt says "Today is 2026-11-21". Put in today's date.
+
+        Digits are single tokens, so the prompt keeps its exact length and every other
+        token. AIDEN_PREFIX_DATE=keep leaves it alone; YYYY-MM-DD sets a fixed date.
+        """
+        want = os.environ.get('AIDEN_PREFIX_DATE', 'auto').strip()
+        if want == 'keep':
+            return ids
+        new = time.strftime('%Y-%m-%d') if want in ('', 'auto') else want
+        m = re.search(r'Today is (\d{4}-\d{2}-\d{2})', self.tok.decode(ids))
+        if not m or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', new):
+            return ids
+        a = self.tok(m[1], add_special_tokens=False)['input_ids']
+        b = self.tok(new, add_special_tokens=False)['input_ids']
+        at = [i for i in range(len(ids) - len(a) + 1) if ids[i:i + len(a)] == a]
+        if len(a) != len(b) or len(at) != 1:
+            print('[stream-2b] date not replaced in the prompt', file=sys.stderr, flush=True)
+            return ids
+        print(f'[stream-2b] prompt date {m[1]} -> {new}', file=sys.stderr, flush=True)
+        return ids[:at[0]] + b + ids[at[0] + len(a):]
+
+    @torch.no_grad()
+    def _merge_lora(self):
+        """Fold the LoRA into a second copy of each weight; keep the original for routing.
+
+        Unmerged, every one of the 186 wrapped layers does two extra matrix products per
+        step. The original weight stays because tool routing runs with the LoRA off.
+        Costs about 2.7 GB. The result is checked on the prompt; if it changes the
+        model's choices, the unmerged path stays. AIDEN_MERGE_LORA=0 turns it off.
+        The LM head (one layer, 248k rows) stays unmerged: merging it costs 1 GB more.
+        """
+        import torch.nn.functional as F
+        on = self.lora_on
+        mods = [(n, m) for n, m in self.model.named_modules()
+                if m.__class__.__name__ == 'LoRALinear']
+
+        def plain(m):
+            scale = self._lora_scale
+            return lambda x: (m.base(x) + (x @ m.A.t() @ m.B.t()) * scale) if on[0] else m.base(x)
+
+        for _, m in mods:
+            m.forward = plain(m)
+        want = os.environ.get('AIDEN_MERGE_LORA', '1') != '0'
+        rep = {'layers': len(mods), 'merged': 0}
+        if not want or not self.prefix_ids:
+            return rep
+
+        def probe():
+            emb = self.model.model.embed_tokens(torch.tensor([self.prefix_ids], device='cuda'))
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                hs = self.model.model(inputs_embeds=emb, use_cache=False).last_hidden_state[0]
+                return S21.combined_logits(hs, self.model, self.fusion).argmax(-1)
+
+        before = probe()
+        try:
+            for name, m in mods:
+                if name == 'lm_head':
+                    continue
+                w = m.base.weight
+                full = (w.float() + self._lora_scale * (m.B.float() @ m.A.float())).to(w.dtype)
+                m.forward = (lambda x, m=m, full=full:
+                             F.linear(x, full if on[0] else m.base.weight, m.base.bias))
+                rep['merged'] += 1
+            rep['same_choice'] = round(float((probe() == before).float().mean()), 4)
+        except torch.cuda.OutOfMemoryError:
+            rep['same_choice'] = 0.0
+            rep['note'] = 'not enough GPU memory'
+        if rep['same_choice'] < 0.95:
+            for _, m in mods:
+                m.forward = plain(m)
+            rep['merged'] = 0
+        torch.cuda.empty_cache()
+        print('[stream-2b] LoRA', json.dumps(rep), file=sys.stderr, flush=True)
+        return rep
 
     # ------------------------------------------------------------ helpers
     def _extend_bridge_rope(self, max_len: int):
@@ -411,13 +417,18 @@ class StreamRuntime:
             e[sp] = self.fusion.special_emb[t[sp] - self.base_vocab].to(e.dtype)
         return e
 
-    def _silence_codes(self, m):
-        x = torch.zeros((1, 1, FRAME), dtype=torch.float32, device='cuda')
-        with torch.no_grad():
-            return m.encode(x)[0, :, 0].cpu().numpy().astype(np.int16)
-
-    def _encode_silence(self, m):
-        return self._silence_codes(m)
+    def _warm_up(self):
+        """Run a few steps before going live, so the first real ones are not the slow ones."""
+        self.ready, emit = True, self.emit
+        self.emit = lambda obj: None
+        try:
+            for _ in range(8):
+                self.step_tick()
+        finally:
+            self.emit, self.ready = emit, False
+        self.mimi.reset_streaming()
+        self._reset_state()
+        self.stats.clear()
 
     def _reset_state(self):
         self.past = None
@@ -430,9 +441,12 @@ class StreamRuntime:
         self.uact_hist = deque(maxlen=125)
         self.aact_hist = deque(maxlen=125)
         self.barge_hist = deque(maxlen=125)
-        self.agent_fb_q = deque()        # (codes[8], rms) per generated 80 ms frame
+        self.agent_fb_q = deque()        # Aiden's audio, 80 ms frames, not heard yet
+        self.reply_s_pending = 0.0       # speech requested but not received yet (estimate)
+        self.speech_failed = None
+        self.talker_started = {}         # response id -> time the thinker began it
         self.agent_rms_hist = deque(maxlen=125 * TICK)
-        self.last_agent_frame = None     # (codes[8], rms) held during 600ms chunk lookahead
+        self.silence_user_codes = np.zeros(8, dtype=np.int16)
         self.prev_u = self.blank_id
         self.prev_tu = self.blank_id
         self.prev_tu_is_base = False
@@ -443,25 +457,13 @@ class StreamRuntime:
         self.dropping = False
         self.reply_tokens = []
         self.silent_run = 0
-        self.bridge_cache = None
-        self.prev_em = torch.full((1, 1, TOKS_PER_TICK), self.bridge.bos_cv2_idx,
-                                  dtype=torch.long, device='cuda')
-        self.prev_last = torch.full((1,), self.bridge.bos_cv2_idx,
-                                    dtype=torch.long, device='cuda')
-        self.cv2_last_tok = -1
-        self.cv2_last_age = 0
-        self.streamer.reset()
+        self._reset_bridge()
         self.talker_running = False
         self.talker_idle = 0
         self.blank_speaking_run = 0
-        self.bridge_pos = 0
-        self.bridge_user_buf = []
-        self.bridge_tu_buf = []
         self.talker_gen = 0
         self.talker_response_id = None
         self.public_response_id = None
-        # Synthesis runs on its own thread; the 160 ms tick thread only feeds
-        # bridge tokens and never blocks on CosyVoice2 flow/HiFT.
         self.asr_queue = ASRTokenQueue(self._tokenize_asr, self.user_start_id,
                                        self.user_end_id)
         self.tool_tokens = deque()       # queued tool-envelope tokens, 4/tick
@@ -478,120 +480,136 @@ class StreamRuntime:
         self.lat_enc = 0.0
         self.lat_tot = 0.0
         self.lat_tick_n = 0
-        self.lat_macro = 0.0
-        self.lat_synth = 0.0
         self.lat_userenc = 0.0
         self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-        if getattr(self, '_synth_started', False):
-            self._cancel_synth()
-        else:
-            self.streamer.reset()
+        self.chunker.reset()
+        self._cancel_synth()
 
-    # ------------------------------------------------------------ synthesis thread
+    def _reset_bridge(self):
+        self.bridge_cache = None
+        self.bridge_pos = 0
+        self.bridge_user_buf = []
+        self.bridge_last = (self.blank_id, None)
+        self.bridge_words = deque()      # (token, hidden state of the same tick), oldest first
+        self.cv2_last_tok = -1
+        self.cv2_last_age = 0
+        if self.bridge is not None:
+            bos = self.bridge.bos_cv2_idx
+            self.prev_em = torch.full((1, 1, TOKS_PER_TICK), bos, dtype=torch.long, device='cuda')
+            self.prev_last = torch.full((1,), bos, dtype=torch.long, device='cuda')
+
+    # ------------------------------------------------------------ speech process
     def _cancel_synth(self):
-        self.synth_gen = int(getattr(self, 'synth_gen', 0)) + 1
-        q = getattr(self, 'synth_q', None)
-        if q is not None:
-            q.put(('cancel', self.synth_gen))
-        self.agent_fb_q.clear()
-        self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
+        """Abandon all speech that was requested, received or not yet heard."""
+        with self.sp_lock:
+            self.synth_gen += 1
+            self.speech.send({'op': 'cancel', 'gen': self.synth_gen})
+            self.outstanding.clear()
+            self.deferred.clear()
+            self.talker_started.clear()
+            self.agent_fb_q.clear()
+            self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
+            self.reply_s_pending = 0.0
 
-    def _synth_loop(self):
-        owner_rid = None
-        while not self.stop_flag.is_set():
-            try:
-                job = self.synth_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if job is None:
-                break
-            kind = job[0]
-            if kind == 'cancel':
-                if job[1] != self.synth_gen:
-                    continue
-                owner_rid = None
-                try:
-                    with self.gpu_lock, torch.no_grad():
-                        self.streamer.reset()
-                    self.agent_fb_q.clear()
+    def _emit_response(self, rid, obj):
+        """Send a response event, but never before an older response has finished.
+
+        The server drops everything from a response as soon as a newer one appears, so
+        early text of the next reply would cut off the end of the current one.
+        """
+        with self.sp_lock:
+            if any(r < rid for r in self.outstanding):
+                self.deferred.append((rid, obj))
+            else:
+                self.emit(obj)
+
+    def _close_response(self, rid):
+        """`rid` is complete (sp_lock held): release events that waited for it."""
+        self.outstanding.pop(rid, None)
+        self.talker_started.pop(rid, None)
+        while self.deferred and not any(r < self.deferred[0][0] for r in self.outstanding):
+            self.emit(self.deferred.popleft()[1])
+
+    def _on_speech(self, msg):
+        """Runs on the speech reader thread; must stay short and never take gpu_lock."""
+        op, rid = msg.get('op'), msg.get('rid')
+        with self.sp_lock:
+            if op == 'dead':
+                for rid in list(self.outstanding):
+                    self._speech_error(rid, 'the speech process stopped')
+                return
+            if msg.get('gen') != self.synth_gen or rid not in self.outstanding:
+                return                                   # cancelled meanwhile
+            if op == 'audio':
+                pcm16 = np.frombuffer(base64.b64decode(msg['b64']), dtype='<i2')
+                self._receive_audio(pcm16, rid, msg)
+            elif op == 'done':
+                if len(self._agent_pcm_rem):             # the last, partly filled frame
+                    pad = np.zeros(FRAME, dtype=np.float32)
+                    pad[:len(self._agent_pcm_rem)] = self._agent_pcm_rem
+                    self.agent_fb_q.append(pad)
                     self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-                except Exception as exc:
-                    print('[stream] synth cancel failed:', repr(exc), file=sys.stderr, flush=True)
-                    traceback.print_exc(file=sys.stderr)
-                continue
-            gen = job[1] if len(job) > 1 else None
-            rid = job[2] if len(job) > 2 else None
-            if gen != self.synth_gen:
-                continue
-            if kind != 'start' and rid != owner_rid:
-                # Queued work from a superseded/failed response cannot touch the
-                # decoder state now owned by another response.
-                continue
-            try:
-                if kind == 'start':
-                    with self.gpu_lock, torch.no_grad():
-                        if gen != self.synth_gen:
-                            continue
-                        owner_rid = rid
-                        self.streamer.reset()
-                elif kind == 'feed':
-                    _, _, rid, t, new_toks = job
-                    t0 = time.perf_counter()
-                    with self.gpu_lock, torch.no_grad():
-                        if gen != self.synth_gen or rid != owner_rid:
-                            continue
-                        chunks = self.streamer.feed(new_toks)
-                        self.lat_synth += time.perf_counter() - t0
-                    if gen == self.synth_gen and rid == owner_rid:
-                        self._emit_audio_chunks(chunks, t, gen, rid)
-                elif kind == 'finish':
-                    _, _, rid, t, reason, final = job
-                    with self.gpu_lock, torch.no_grad():
-                        if gen != self.synth_gen or rid != owner_rid:
-                            continue
-                        chunks = [] if self.dropping else self.streamer.flush()
-                    if gen != self.synth_gen or rid != owner_rid:
-                        continue
-                    self._emit_audio_chunks(chunks, t, gen, rid)
-                    if gen != self.synth_gen or rid != owner_rid:
-                        continue
-                    if final:
-                        self.emit({'op': 'stream_reply', 'text': final, 'tick': t,
-                                   'response_id': rid})
-                    self.agent_fb_q.clear()
-                    self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-                    self.emit({'op': 'stream_done', 'reason': reason, 'tick': t,
-                               'response_id': rid, 'text': final})
-                    owner_rid = None
-            except Exception as exc:
-                print('[stream] synth job failed:', repr(exc), file=sys.stderr, flush=True)
-                traceback.print_exc(file=sys.stderr)
-                if kind in ('start', 'feed', 'finish') and gen == self.synth_gen \
-                        and rid == owner_rid:
-                    # Only the response that owned decoder state is failed.
-                    # Other queued/in-progress responses use different rids and
-                    # must not be torn down by this error.
-                    owner_rid = None
-                    with self.gpu_lock:
-                        if gen != self.synth_gen:
-                            continue
-                        owns_talker = getattr(self, 'talker_response_id', None) == rid
-                        owns_public = getattr(self, 'public_response_id', None) == rid
-                        if owns_talker:
-                            self.talker_running = False
-                            self.talker_response_id = None
-                        if owns_public:
-                            self.public_response_id = None
-                            self.reply_tokens = []
-                        if owns_talker or owns_public:
-                            self.agent_fb_q.clear()
-                            self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-                        t_err = job[3] if len(job) > 3 else int(getattr(self, 'tick_index', 0))
-                        self.emit({'op': 'stream_error', 'reason': 'synth_error',
-                                   'response_id': rid, 'tick': t_err,
-                                   'message': str(exc)[:240]})
-                        self.emit({'op': 'stream_done', 'reason': 'synth_error',
-                                   'response_id': rid, 'tick': t_err})
+                self.reply_s_pending = 0.0
+                end = self.outstanding[rid]
+                if end.get('text'):
+                    self.emit({'op': 'stream_reply', 'text': end['text'], 'tick': end['tick'],
+                               'response_id': rid})
+                self.emit({'op': 'stream_done', 'reason': end.get('reason') or 'done',
+                           'tick': end['tick'], 'response_id': rid, 'text': end.get('text') or ''})
+                self._close_response(rid)
+            elif op == 'error':
+                self._speech_error(rid, str(msg.get('message') or ''))
+
+    def _receive_audio(self, pcm16, rid, msg):
+        now = time.monotonic()
+        t0 = self.talker_started.pop(rid, None)
+        if t0 is not None:
+            print(f'[stream] first_audio rid={rid} ms={(now - t0) * 1000:.0f} '
+                  f'synth_ms={msg.get("ms")} dur={msg.get("dur")}', file=sys.stderr, flush=True)
+        self.reply_s_pending = max(0.0, self.reply_s_pending - len(pcm16) / RATE)
+        for i in range(0, len(pcm16), WIRE_CHUNK):
+            part = pcm16[i:i + WIRE_CHUNK]
+            self.seq += 1
+            self.emit({'op': 'stream_audio', 'seq': self.seq, 'tick': msg.get('tick'),
+                       'response_id': rid, 'dur': round(len(part) / RATE, 3),
+                       'b64': base64.b64encode(part.tobytes()).decode('ascii')})
+        # The same samples, one 80 ms frame per tick, are what the thinker hears.
+        x = np.concatenate([self._agent_pcm_rem, pcm16.astype(np.float32) / 32768.0])
+        n = (len(x) // FRAME) * FRAME
+        self.agent_fb_q.extend(x[:n].reshape(-1, FRAME))
+        self._agent_pcm_rem = x[n:].copy()
+
+    def _speech_error(self, rid, message):
+        tick = int(self.tick_index)
+        self.speech_failed = rid
+        self.reply_s_pending = 0.0
+        self.emit({'op': 'stream_error', 'reason': 'synth_error', 'response_id': rid,
+                   'tick': tick, 'message': message[:240]})
+        self.emit({'op': 'stream_done', 'reason': 'synth_error', 'response_id': rid, 'tick': tick})
+        self._close_response(rid)
+
+    def _speak(self, kind, t, **payload):
+        rid = self.talker_response_id
+        ok = self.speech.send({'op': kind, 'gen': self.talker_gen, 'rid': rid, 'tick': t, **payload})
+        if not ok:
+            with self.sp_lock:
+                if rid in self.outstanding:
+                    self._speech_error(rid, 'the speech process is not running')
+        return ok
+
+    def _speak_text(self, t, final=False):
+        while True:
+            with self.sp_lock:
+                buffered = len(self.agent_fb_q) * TICK_S + self.reply_s_pending
+            piece = self.chunker.take(buffered, final=final)
+            if piece is None:
+                return
+            with self.sp_lock:
+                self.reply_s_pending += self.chunker.estimate_s(piece)
+            if os.environ.get('STREAM_DEBUG') == '1':
+                print(f'[stream] speak t={t} buffered={buffered:.2f}s {piece!r}', file=sys.stderr, flush=True)
+            if not self._speak('text', t, text=piece, last=final, n=self.chunker.pieces):
+                return
 
     def emit(self, obj: dict):
         with self.out_lock:
@@ -615,20 +633,8 @@ class StreamRuntime:
             # runs over 160 ms; keep the queue real-time (~0.64 s max).
             while len(self.user_q) > 8:
                 self.user_q.popleft()
+                self.user_dropped += 1
         self.pending_pcm = x[n:].copy() if n < len(x) else np.zeros((0,), dtype=np.float32)
-
-    @torch.no_grad()
-    def _encode_user_frames(self, frames: list[np.ndarray]) -> np.ndarray:
-        seg = np.stack(frames).astype(np.float32)
-        xt = torch.from_numpy(seg).float().cuda().reshape(1, 1, -1)
-        c = self.mimi_user.encode(xt)[0]           # [8, nframes]
-        return c.transpose(0, 1).cpu().numpy().astype(np.int16)
-
-    @torch.no_grad()
-    def _encode_agent_block(self, block: np.ndarray) -> np.ndarray:
-        xt = torch.from_numpy(block).float().cuda().reshape(1, 1, -1)
-        c = self.mimi_agent.encode(xt)[0]          # [8, nframes]
-        return c.transpose(0, 1).cpu().numpy().astype(np.int16)
 
     def _tokenize_asr(self, text: str) -> list[int]:
         return [int(i) for i in self.tok(text, add_special_tokens=False)['input_ids']]
@@ -671,6 +677,10 @@ class StreamRuntime:
             'text': self.last_head_text, 'yield_run': int(self.yield_run),
             'dropping': bool(self.dropping),
             'asr_pending': self.asr_queue.pending_count,
+            'speech': self.speech_backend, 'tick_ms': [round(v, 1) for v in self._tick_percentiles()],
+            'late_ticks': self.late_ticks, 'mic_dropped': self.user_dropped,
+            'speech_waiting': len(self.outstanding), 'own_voice_frames': len(self.agent_fb_q),
+            'lora': self.lora_report,
         }
 
     # ------------------------------------------------------------ tick step
@@ -679,93 +689,131 @@ class StreamRuntime:
         self.last_response_id = self.response_seq
         return self.response_seq
 
-    def _emit_audio_chunks(self, chunks: list, t: int, gen: int | None = None,
-                           response_id: int | None = None):
-        """Emit synthesized audio and route it back through the agent encoder.
-
-        Encoding, the cancellation check, feedback enqueue and PCM emission are
-        one critical section with cancel/stop/reset.  Otherwise Stop can land
-        while Mimi is encoding and let obsolete audio escape by one chunk.
-        """
-        with self.gpu_lock, torch.no_grad():
-            for chunk in chunks:
-                if gen is not None and gen != self.synth_gen:
-                    return
-                chunk = np.asarray(chunk, dtype=np.float32)
-                if len(chunk) == 0:
-                    continue
-                if self.dropping:
-                    self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-                    continue
-                pcm = np.concatenate([self._agent_pcm_rem, chunk]) if len(self._agent_pcm_rem) else chunk
-                n = (len(pcm) // FRAME) * FRAME
-                nf = n // FRAME
-                if nf > 0:
-                    block = pcm[:n].reshape(nf, FRAME)
-                    codes = self._encode_agent_block(block)
-                    if gen is not None and gen != self.synth_gen:
-                        return
-                    for i in range(nf):
-                        rms = float(np.sqrt(np.mean(block[i] ** 2)) + 1e-12)
-                        self.agent_fb_q.append((codes[i], rms))
-                self._agent_pcm_rem = pcm[n:].copy() if n < len(pcm) else np.zeros((0,), dtype=np.float32)
-                peak = float(np.max(np.abs(chunk))) if len(chunk) else 0.0
-                if peak > 1e-4:
-                    pcm16 = np.clip(np.rint(chunk * 32767.0), -32768, 32767).astype('<i2')
-                    self.seq += 1
-                    self.emit({
-                        'op': 'stream_audio', 'seq': self.seq, 'tick': t,
-                        'response_id': response_id,
-                        'dur': round(len(pcm16) / RATE, 3),
-                        'b64': base64.b64encode(pcm16.tobytes()).decode('ascii'),
-                    })
-                self.last_audio_emit = time.time()
+    def _start_talker(self):
+        """The thinker produced the first word of a spoken reply."""
+        self.talker_running = True
+        rid = self.public_response_id
+        if rid is None:
+            rid = self.public_response_id = self._new_response_id()
+        self.talker_response_id = rid
+        self.talker_gen = self.synth_gen
+        self._reset_bridge()
+        self.chunker.reset()
+        with self.sp_lock:
+            self.outstanding[rid] = {}
+            self.talker_started[rid] = time.monotonic()
+        self._speak('start', self.tick_index)
 
     def _finish_talker(self, t: int, reason: str = 'done'):
-        """Queue a final buffer flush and end-of-turn signal for the synth thread."""
+        """No more words: speak what is left, then let the speech process say `done`."""
         if not self.talker_running:
             return
-        self.talker_running = False
+        if self.speech_backend == 'qwen3tts':
+            self._speak_text(t, final=True)
+        else:
+            while self.bridge_words:                 # words still waiting for a bridge step
+                self._bridge_step(t, self.bridge_user_buf[-BRIDGE_MACRO_TICKS:])
         rid = self.talker_response_id
-        self.talker_response_id = None
+        final = dedup_text(self.reply_tokens, self.tok) if self.reply_tokens else ''
+        self.talker_running = False
         if self.public_response_id == rid:
             self.public_response_id = None
-        final = ''
-        if self.reply_tokens:
-            final = dedup_text(self.reply_tokens, self.tok)
+        self.reply_tokens = []
+        self.silent_run = 0
+        self.last_head_text = ''
+        with self.sp_lock:
+            if rid in self.outstanding:
+                self.outstanding[rid] = {'text': final, 'reason': reason, 'tick': t}
+        self._speak('finish', t)
+        self.talker_response_id = None
+
+    def _next_audio_frames(self):
+        """This tick's two 80 ms frames: microphone, and what Aiden's speaker plays."""
+        user, urms = self.user_q.popleft() if self.user_q else (self.silence_frame, 0.0)
+        with self.sp_lock:
+            agent = self.agent_fb_q.popleft() if self.agent_fb_q else None
+            waiting = bool(self.outstanding)
+        arms = 0.0 if agent is None else float(np.sqrt(np.mean(agent ** 2)) + 1e-12)
+        pair = np.stack([user, self.silence_frame if agent is None else agent])[:, None]
+        with torch.no_grad():
+            codes = self.mimi.encode(torch.from_numpy(pair).float().cuda())   # [2, 8, 1]
+        codes = codes[:, :, 0].cpu().numpy().astype(np.int16)
+        return codes[0], float(urms), codes[1], arms, agent is not None, waiting
+
+    def _agent_inputs(self, t, codes, arms, heard, waiting):
+        """(codes, valid, active) describing Aiden's own voice. AIDEN_FEEDBACK_POLICY:
+
+        sound     exactly what its speaker plays, silence included. Default for cosyvoice2,
+                  whose audio follows the thinker closely.
+        activity  only whether Aiden is audible right now; the content counts as missing.
+                  Default for qwen3tts. In training, its own voice came at most 4 ticks
+                  (0.32 s) late, or was missing for a whole window while the full answer was
+                  still expected. A text voice is later than that, and the thinker then
+                  waits for itself, skips words and repeats phrases. Its own words stay in
+                  its context as text in any case.
+        decision  experiment: unfinished audio counts as missing, and "active" also follows
+                  the thinker's own decision to speak. Worse than `sound` offline.
+        """
+        if arms > 0:
+            self.agent_rms_hist.append(arms)
+        ar = np.asarray(self.agent_rms_hist, dtype=np.float32) if self.agent_rms_hist else np.zeros(1, np.float32)
+        loud = int(arms > max(0.03 * float(np.percentile(ar, 99)), 0.003)) if arms > 0 else 0
+        if t == 0:
+            return np.zeros_like(codes), False, 0
+        if self.feedback_policy == 'activity':
+            return np.zeros_like(codes), False, loud
+        if self.feedback_policy != 'decision':
+            return codes, True, loud
+        deciding = (not self.dropping
+                    and self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)))
+        if not heard and (waiting or self.talker_running or deciding):
+            return np.zeros_like(codes), False, int(deciding)
+        return codes, True, int(loud or deciding)
+
+    def _unmute_for_new_message(self, ids):
+        """A dropped reply stays mute until the thinker decides to respond, or has read a
+        complete new message: it often answers that one without a fresh RESPOND."""
+        if self.dropping and self.user_end_id in ids:
+            self.dropping = False
+
+    def stop_reply(self, stop_id=None):
+        """Stop button, or a typed message while Aiden speaks."""
+        with self.gpu_lock:
+            cancelled_rid = (self.talker_response_id or self.public_response_id
+                             or getattr(self, 'last_response_id', None))
+            # The thinker may be in the middle of a sentence. Tell it that its reply was
+            # dropped, as after a spoken interruption (see _unmute_for_new_message).
+            # Otherwise it finishes the old sentence as a new reply.
+            self.dropping = bool(self.dropping or self.talker_running or self.reply_tokens
+                                 or self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)))
+            self._cancel_synth()
+            self.asr_queue.clear()
+            self.talker_running = False
+            self.blank_speaking_run = 0
+            self.yield_run = 0
             self.reply_tokens = []
             self.silent_run = 0
             self.last_head_text = ''
-        self.last_agent_frame = None
-        self.bridge_user_buf = []
-        self.bridge_tu_buf = []
-        self.synth_q.put(('finish', self.talker_gen, rid, t, reason, final))
+            self.talker_response_id = None
+            self.public_response_id = None
+            # Emit under the lock so a ticker cannot open a new response
+            # before the controller receives the Stop acknowledgement.
+            self.emit({'op': 'stop_ok', 'response_id': cancelled_rid, 'stop_id': stop_id})
 
-    @torch.no_grad()
-    def _next_user_tick(self):
-        if self.user_q:
-            fr, r = self.user_q.popleft()
-        else:
-            fr, r = self.silence_frame, 0.0
-        seg = np.asarray(fr, dtype=np.float32).reshape(1, 1, -1)
-        xt = torch.from_numpy(seg).float().cuda()
-        c = self.mimi_user.encode(xt)[0]          # [8, 1]
-        codes = c.transpose(0, 1).cpu().numpy().astype(np.int16)[0]  # (8,)
-        return codes, float(r)
+    def _pick_token(self, logits):
+        """Greedy choice, but never the same word token on two adjacent ticks.
 
-    def _next_agent_tick(self, t: int):
-        if t == 0:
-            return np.zeros((8,), dtype=np.int16), 0.0, False
-        if self.agent_fb_q:
-            codes, rms = self.agent_fb_q.popleft()
-            self.last_agent_frame = (codes, rms)
-        elif self.talker_running and not self.dropping and self.last_agent_frame is not None:
-            # Hold last real emitted frame during CosyVoice2's lookahead window
-            # so we do not slam the thinker with false silence.
-            codes, rms = self.last_agent_frame
-        else:
-            codes, rms = self.silence_agent_codes, 0.0
-        return np.asarray(codes, dtype=np.int16), float(rms), True
+        In the training labels a token stands only on the first frame of its word, so the
+        next tick is a blank or another token. When the audio Aiden hears does not match
+        what it wrote, the model breaks this rule and loops ("The The The ..."), and each
+        repeat feeds the next. Real repeats ("very very", "22") are separate spoken words
+        with a blank tick in between, and stay possible.
+        AIDEN_ADJACENT_REPEATS=allow turns the rule off.
+        """
+        if self.no_adjacent_repeats and 0 <= self.prev_u < SPECIAL_TOK_START:
+            logits = logits.clone()
+            logits[self.prev_u] = float('-inf')
+        return int(logits.argmax(-1).item())
 
     def step_tick(self):
         if not self.ready:
@@ -776,18 +824,13 @@ class StreamRuntime:
 
         # ---- audio inputs & activity --------------------------------------
         t_ue = time.perf_counter()
-        uc_single, urms = self._next_user_tick()
+        uc_single, urms, ac_raw, arms, heard, waiting = self._next_audio_frames()
         self.lat_userenc += time.perf_counter() - t_ue
-        ac_single, arms, valid_agent = self._next_agent_tick(t)
+        ac_single, valid_agent, aact = self._agent_inputs(t, ac_raw, arms, heard, waiting)
         self.user_rms_hist.append(float(urms))
         ur = np.asarray(self.user_rms_hist, dtype=np.float32)
         uthr = max(0.03 * float(np.percentile(ur, 99)), 0.003)
         uact = int(urms > uthr)
-        if arms > 0:
-            self.agent_rms_hist.append(arms)
-        ar = np.asarray(self.agent_rms_hist, dtype=np.float32) if self.agent_rms_hist else np.zeros(1, np.float32)
-        athr = max(0.03 * float(np.percentile(ar, 99)), 0.003)
-        aact = int(arms > athr) if arms > 0 else 0
         self.uact_hist.append(uact)
         self.aact_hist.append(aact)
         barge_arr = S21.takeover_latch(np.asarray(self.uact_hist),
@@ -803,6 +846,7 @@ class StreamRuntime:
             if self.tool_tokens:
                 pre_ids.append(('kind2', self.tool_tokens.popleft()))
         pre_id_list = [i for _, i in pre_ids]
+        self._unmute_for_new_message(pre_id_list)
 
         # runtime state from predicted resp_ctrl / floor / previous token
         if self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)):
@@ -867,7 +911,7 @@ class StreamRuntime:
             rc = int(self.heads['resp_ctrl'](h).argmax(-1).item()) if 'resp_ctrl' in self.heads else int(SC.RESP_IDLE)
             tok_logits = S21.combined_logits(
                 h_self + self.fusion.slot_emb[0].unsqueeze(0), self.model, self.fusion)
-            tu = int(tok_logits[0].argmax(-1).item())
+            tu = self._pick_token(tok_logits[0])
             floor_probs = [float(x) for x in floor_probs_t.detach().cpu().tolist()]
         self.lat_sum += time.perf_counter() - t_thk
         self.lat_n += 1
@@ -895,7 +939,6 @@ class StreamRuntime:
             self.dropping = True
             self.talker_running = False
             self.blank_speaking_run = 0
-            self.last_agent_frame = None
             cancelled_rid = (self.talker_response_id or self.public_response_id
                              or getattr(self, 'last_response_id', None))
             self._cancel_synth()
@@ -929,17 +972,17 @@ class StreamRuntime:
                 txt = dedup_text(self.reply_tokens, self.tok)
                 self.last_head_text = txt
                 if txt:
-                    self.emit({'op': 'stream_text', 'text': txt, 'tick': t,
-                               'response_id': rid})
+                    self._emit_response(rid, {'op': 'stream_text', 'text': txt, 'tick': t,
+                                              'response_id': rid})
             elif tu == TOK_SILENCE:
                 self.silent_run += 1
                 if self.silent_run >= SILENT_TIMEOUT and self.reply_tokens and not self.talker_running:
                     rid = self.public_response_id or self._new_response_id()
                     final = dedup_text(self.reply_tokens, self.tok)
-                    self.emit({'op': 'stream_reply', 'text': final, 'tick': t,
-                               'response_id': rid})
-                    self.emit({'op': 'stream_done', 'reason': 'reply_done', 'tick': t,
-                               'response_id': rid, 'text': final})
+                    self._emit_response(rid, {'op': 'stream_reply', 'text': final, 'tick': t,
+                                              'response_id': rid})
+                    self._emit_response(rid, {'op': 'stream_done', 'reason': 'reply_done', 'tick': t,
+                                              'response_id': rid, 'text': final})
                     self.reply_tokens = []
                     self.silent_run = 0
                     self.last_head_text = ''
@@ -950,7 +993,13 @@ class StreamRuntime:
         self.prev_u = tu
         self.prev_rc = rc
 
-        # ---- bridge step + streaming CosyVoice2 --------------------------
+        # ---- voice --------------------------------------------------------
+        if self.speech_failed is not None:
+            if self.talker_running and self.talker_response_id == self.speech_failed:
+                self.talker_running = False
+                self.talker_response_id = self.public_response_id = None
+                self.reply_tokens = []
+            self.speech_failed = None
         # Only start/keep the talker alive when the thinker emits REAL text
         # tokens (tu < SPECIAL_TOK_START). Starting/holding on <|text_blank|> +
         # self-fed fb_q creates an endless self-babbling loop on silence.
@@ -962,24 +1011,7 @@ class StreamRuntime:
             self.blank_speaking_run += 1
             self.talker_idle += 1
         if not self.talker_running and is_text_tok and not self.dropping:
-            self.talker_running = True
-            self.bridge_pos = 0
-            self.bridge_cache = None
-            self.bridge_user_buf = []
-            self.bridge_tu_buf = []
-            self.prev_em = torch.full((1, 1, TOKS_PER_TICK), self.bridge.bos_cv2_idx,
-                                      dtype=torch.long, device='cuda')
-            self.prev_last = torch.full((1,), self.bridge.bos_cv2_idx,
-                                        dtype=torch.long, device='cuda')
-            self.cv2_last_tok = -1
-            self.cv2_last_age = 0
-            rid = self.public_response_id
-            if rid is None:
-                rid = self._new_response_id()
-                self.public_response_id = rid
-            self.talker_response_id = rid
-            self.talker_gen = self.synth_gen
-            self.synth_q.put(('start', self.talker_gen, rid))
+            self._start_talker()
         elif self.talker_running and (
                 self.blank_speaking_run >= BLANK_TIMEOUT
                 or (rc == int(SC.RESP_END) and self.blank_speaking_run >= 4)):
@@ -987,83 +1019,104 @@ class StreamRuntime:
                                 else 'blank_timeout')
         t_br = time.perf_counter()
         if self.talker_running and not self.dropping:
-            # The uploaded 2B CV2 bridge was trained on 160 ms macro ticks
-            # (2 x 80 ms user frames, 4 CV2 tokens per macro tick).  Accumulate
-            # two 80 ms thinker ticks before stepping the bridge.
-            self.bridge_user_buf.append(np.asarray(uc_single, dtype=np.int16).copy())
-            self.bridge_tu_buf.append(int(tu))
-            if len(self.bridge_user_buf) >= BRIDGE_MACRO_TICKS:
-                try:
-                    with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                        frames = self.bridge_user_buf[-BRIDGE_MACRO_TICKS:]
-                        tus = self.bridge_tu_buf[-BRIDGE_MACRO_TICKS:]
-                        base_vals = [v for v in tus if v < SPECIAL_TOK_START]
-                        tu_macro = int(base_vals[-1] if base_vals else tus[-1])
-                        tid_i, st_i = pred_tok_to_inputs(np.asarray([tu_macro], np.int64))
-                        tid_val = int(tid_i[0]); st_val = int(st_i[0])
-                        # causal last_active/age update
-                        if st_val == TC.STATE_SILENCE:
-                            self.cv2_last_tok = -1; self.cv2_last_age = 0
-                        elif tid_val >= 0:
-                            self.cv2_last_tok = tid_val; self.cv2_last_age = 0
-                        elif self.cv2_last_tok >= 0:
-                            self.cv2_last_age = min(MAX_TOK_AGE, self.cv2_last_age + 1)
-                        h_full = h_self.view(1, 1, self.d_model).to(torch.bfloat16)
-                        tid = torch.tensor([[tid_val]], dtype=torch.long, device='cuda')
-                        ltid = torch.tensor([[int(self.cv2_last_tok)]], dtype=torch.long, device='cuda')
-                        age = torch.tensor([[int(self.cv2_last_age)]], dtype=torch.long, device='cuda')
-                        ts = torch.tensor([[st_val]], dtype=torch.long, device='cuda')
-                        u_frames = np.stack(frames, axis=0)[None, None]  # [1,1,2,8]
-                        u_lat = self.bridge.user_codes_to_lat(
-                            torch.from_numpy(u_frames).long().cuda()).to(torch.bfloat16)
-                        ht, self.bridge_cache = self.bridge.macro_forward(
-                            h_full, tid, ltid, age, ts, u_lat, self.prev_em,
-                            kv_caches=self.bridge_cache, pos_offset=self.bridge_pos)
-                        self.bridge_pos += 1
-                        tk = self.bridge.sample_tick_tokens(
-                            ht[:, 0], self.prev_last, temperature=0.5, top_p=0.85, top_k=20)
-                        self.prev_em = tk.unsqueeze(1)
-                        self.prev_last = tk[:, -1]
-                        new_toks = [int(x) for x in tk[0].tolist()]
-                    self.bridge_user_buf = []
-                    self.bridge_tu_buf = []
-                    self.synth_q.put(('feed', self.talker_gen, self.talker_response_id,
-                                      t, new_toks))
-                    self.lat_br += time.perf_counter() - t_br
-                except Exception as exc:
-                    print('[stream-2b] bridge failed:', repr(exc), file=sys.stderr, flush=True)
-                    traceback.print_exc(file=sys.stderr)
+            if self.speech_backend == 'qwen3tts':
+                self.chunker.update(dedup_text(self.reply_tokens, self.tok))
+                self._speak_text(t)
+            else:
+                # The 2B bridge was trained on 160 ms steps: two 80 ms thinker ticks each.
+                self.bridge_user_buf.append(np.asarray(uc_single, dtype=np.int16).copy())
+                self.bridge_last = (int(tu), h_self)
+                if is_text_tok:
+                    self.bridge_words.append((int(tu), h_self))
+                if len(self.bridge_user_buf) >= BRIDGE_MACRO_TICKS:
+                    frames, self.bridge_user_buf = self.bridge_user_buf, []
+                    self._bridge_step(t, frames)
         self.lat_br += time.perf_counter() - t_br
         self.lat_tot += time.perf_counter() - t_wall
         self.lat_tick_n += 1
+        self.stats.append(time.perf_counter() - t_wall)
 
         # ---- periodic latency log ----------------------------------------
         if self.verbose and (t + 1) % 20 == 0:
             n = max(1, self.lat_n)
             m = max(1, self.lat_tick_n)
+            p50, p95 = self._tick_percentiles()
             print(f'[stream] tick={t+1} thk={self.lat_sum/n*1000:.1f}ms '
-                  f'macro={self.lat_macro/m*1000:.1f}ms synth={self.lat_synth/m*1000:.1f}ms '
-                  f'enc={self.lat_enc/m*1000:.1f}ms uenc={self.lat_userenc/m*1000:.1f}ms '
-                  f'tot={self.lat_tot/m*1000:.1f}ms '
+                  f'enc={self.lat_userenc/m*1000:.1f}ms voice={self.lat_br/m*1000:.1f}ms '
+                  f'tot={self.lat_tot/m*1000:.1f}ms p50={p50:.1f} p95={p95:.1f} late={self.late_ticks} '
+                  f'mic_dropped={self.user_dropped} '
                   f'floor={FLOORS[floor_pred]} tu={tu} barge={barge} '
-                  f'uact={uact} state={state_t} user_q={len(self.user_q)} fb_q={len(self.agent_fb_q)} '
+                  f'uact={uact} aact={aact} valid={int(valid_agent)} state={state_t} '
+                  f'user_q={len(self.user_q)} fb_q={len(self.agent_fb_q)} '
                   f'asr_q={self.asr_queue.pending_count} tool_q={len(self.tool_tokens)}',
                   file=sys.stderr, flush=True)
             self.lat_sum = 0.0; self.lat_n = 0
-            self.lat_br = 0.0; self.lat_enc = 0.0; self.lat_tot = 0.0; self.lat_tick_n = 0
-            self.lat_macro = 0.0; self.lat_synth = 0.0; self.lat_userenc = 0.0
+            self.lat_br = 0.0; self.lat_tot = 0.0; self.lat_tick_n = 0
+            self.lat_userenc = 0.0
         if self.verbose and t % 10 == 0:
             dt = (time.perf_counter() - t_wall) * 1000
             if dt > 220:
                 print(f'[stream] SLOW tick {t} {dt:.0f}ms', file=sys.stderr, flush=True)
+
+    def _tick_percentiles(self):
+        if not self.stats:
+            return 0.0, 0.0
+        x = np.asarray(self.stats) * 1000
+        return float(np.percentile(x, 50)), float(np.percentile(x, 95))
+
+    @torch.no_grad()
+    def _bridge_step(self, t, frames):
+        """One 160 ms bridge step -> four CosyVoice2 tokens.
+
+        In training a word and the hidden state came from the same step. Words therefore
+        queue together with their own hidden state; a second word within two ticks is
+        spoken one step later instead of being lost.
+        """
+        tu, h = self.bridge_words.popleft() if self.bridge_words else self.bridge_last
+        frames = list(frames) or [self.silence_user_codes]
+        while len(frames) < BRIDGE_MACRO_TICKS:
+            frames.append(frames[-1])
+        try:
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                tid_i, st_i = pred_tok_to_inputs(np.asarray([tu], np.int64))
+                tid_val = int(tid_i[0]); st_val = int(st_i[0])
+                # causal last_active/age update
+                if st_val == TC.STATE_SILENCE:
+                    self.cv2_last_tok = -1; self.cv2_last_age = 0
+                elif tid_val >= 0:
+                    self.cv2_last_tok = tid_val; self.cv2_last_age = 0
+                elif self.cv2_last_tok >= 0:
+                    self.cv2_last_age = min(MAX_TOK_AGE, self.cv2_last_age + 1)
+                h_full = h.view(1, 1, self.d_model).to(torch.bfloat16)
+                tid = torch.tensor([[tid_val]], dtype=torch.long, device='cuda')
+                ltid = torch.tensor([[int(self.cv2_last_tok)]], dtype=torch.long, device='cuda')
+                age = torch.tensor([[int(self.cv2_last_age)]], dtype=torch.long, device='cuda')
+                ts = torch.tensor([[st_val]], dtype=torch.long, device='cuda')
+                u_frames = np.stack(frames, axis=0)[None, None]  # [1,1,2,8]
+                u_lat = self.bridge.user_codes_to_lat(
+                    torch.from_numpy(u_frames).long().cuda()).to(torch.bfloat16)
+                ht, self.bridge_cache = self.bridge.macro_forward(
+                    h_full, tid, ltid, age, ts, u_lat, self.prev_em,
+                    kv_caches=self.bridge_cache, pos_offset=self.bridge_pos)
+                self.bridge_pos += 1
+                tk = self.bridge.sample_tick_tokens(
+                    ht[:, 0], self.prev_last, temperature=0.5, top_p=0.85, top_k=20)
+                self.prev_em = tk.unsqueeze(1)
+                self.prev_last = tk[:, -1]
+                new_toks = [int(x) for x in tk[0].tolist()]
+        except Exception as exc:
+            print('[stream-2b] bridge failed:', repr(exc), file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            return
+        self._speak('tokens', t, toks=new_toks)
 
     def route(self, text: str, system: str | None = None,
               tools: list | None = None, max_new: int = 128,
               cancel_token: int | None = None) -> dict:
         """Unforced LoRA-off native XML routing burst on the SAME s37 Qwen model.
 
-        Zero extra VRAM; runs under `self.gpu_lock` so it never collides with
-        the persistent duplex KV cache. `cancel_token` is the Stop generation
+        Runs on the original (LoRA-free) weights and takes `gpu_lock` once per token, so
+        the 80 ms ticks continue in between. `cancel_token` is the Stop generation
         captured when the command arrived; abort between forward calls so Stop
         never waits for the rest of a 128-token burst.
         """
@@ -1074,18 +1127,16 @@ class StreamRuntime:
                  'ttft_ms': 0.0, 'total_ms': 0.0, 'tokens': 0}
         if getattr(self, 'stop_seq', 0) != cancel_token:
             return {**empty, 'aborted': True}
-        import re
         import duplex_xml_call_5090 as XML
         if not user_txt:
             return empty
-        sys_txt = self.personality if system is None else system
-        tl = self.all_tools if tools is None else tools
-        try:
+        if system is None and tools is None:
+            pfx = self._router_prefix()
+        else:
             import duplex_prefix_only_5090 as PFX
-            pfx = list(PFX.render_prefix(self.tok, sys_txt, tl))
+            pfx = list(PFX.render_prefix(self.tok, self.personality if system is None else system,
+                                         self.all_tools if tools is None else tools))
             pfx = list(S21.strip_forced_tool(np.asarray(pfx, np.int64), self.tok))
-        except Exception:
-            pfx = list(self.prefix_ids)
         tail = (f'<|im_start|>user\n{user_txt}<|im_end|>\n'
                 f'<|im_start|>assistant\n<think>\n\n</think>\n\n')
         tail_ids = self.tok(tail, add_special_tokens=False)['input_ids']
@@ -1095,33 +1146,29 @@ class StreamRuntime:
         ttft_ms = 0.0
         gen = []
         aborted = False
-        with self.gpu_lock:
+        call_id = int(self.tok.convert_tokens_to_ids('<tool_call>'))
+        past, nxt = None, ids
+        # One lock per token: a tick can run between any two of them.
+        while len(gen) < max_new:
             if getattr(self, 'stop_seq', 0) != cancel_token:
-                return {**empty, 'aborted': True}
-            XML.set_lora_enabled(self.model, False)
-            try:
-                with torch.no_grad():
-                    emb = self.model.model.embed_tokens(ids)
-                    out = self.model.model(inputs_embeds=emb, use_cache=True)
-                    past = out.past_key_values
-                    logits = self.model.lm_head(out.last_hidden_state[:, -1:])
-                    nxt = logits.argmax(-1)
-                    ttft_ms = (time.perf_counter() - t0) * 1000.0
-                    gen.append(int(nxt.item()))
-                    for _ in range(max_new - 1):
-                        if getattr(self, 'stop_seq', 0) != cancel_token:
-                            aborted = True
-                            break
-                        if gen[-1] == im_end:
-                            break
-                        e = self.model.model.embed_tokens(nxt)
-                        out = self.model.model(inputs_embeds=e, past_key_values=past, use_cache=True)
-                        past = out.past_key_values
-                        logits = self.model.lm_head(out.last_hidden_state[:, -1:])
-                        nxt = logits.argmax(-1)
-                        gen.append(int(nxt.item()))
-            finally:
-                XML.set_lora_enabled(self.model, True)
+                aborted = True
+                break
+            with self.gpu_lock, torch.no_grad():
+                self.lora_on[0] = False
+                try:
+                    out = self.model.model(inputs_embeds=self.model.model.embed_tokens(nxt),
+                                           past_key_values=past, use_cache=True)
+                    nxt = self.model.lm_head(out.last_hidden_state[:, -1:]).argmax(-1)
+                    tok_id = int(nxt.item())
+                finally:
+                    self.lora_on[0] = True
+            past = out.past_key_values
+            if not gen:
+                ttft_ms = (time.perf_counter() - t0) * 1000.0
+            gen.append(tok_id)
+            # Only tool calls matter here; the reply itself is the thinker's job.
+            if tok_id == im_end or (len(gen) == 16 and call_id not in gen):
+                break
         total_ms = (time.perf_counter() - t0) * 1000.0
         if aborted or getattr(self, 'stop_seq', 0) != cancel_token:
             return {**empty, 'aborted': True, 'ttft_ms': round(ttft_ms, 1),
@@ -1146,17 +1193,32 @@ class StreamRuntime:
             'tokens': len(gen),
         }
 
+    def _router_prefix(self):
+        """The stored prompt, plus the calculator it does not list.
+
+        The prompt arrives as token ids, so there is no tool list to rebuild it from; the
+        router used to run without any tools at all. The thinker's own prompt is unchanged.
+        """
+        if getattr(self, '_router_ids', None) is None:
+            ids = list(self.prefix_ids)
+            text = self.tok.decode(ids)
+            if '"calculate"' not in text and '\n</tools>' in text:
+                spec = {'type': 'function', 'function': {
+                    'name': 'calculate', 'description': 'Evaluate an arithmetic expression.',
+                    'parameters': {'type': 'object', 'properties': {'expression': {'type': 'string'}},
+                                   'required': ['expression']}}}
+                ids = self.tok(text.replace('\n</tools>', '\n' + json.dumps(spec) + '\n</tools>', 1),
+                               add_special_tokens=False)['input_ids']
+            self._router_ids = ids
+        return self._router_ids
+
     def close(self):
         self.stop_flag.set()
-        self.synth_q.put(None)
-        if getattr(self, 'synth_thread', None) is not None:
-            self.synth_thread.join(timeout=2.0)
-        for ctx in (getattr(self, '_enc_user_ctx', None), getattr(self, '_enc_agent_ctx', None)):
-            if ctx is not None:
-                try:
-                    ctx.__exit__(None, None, None)
-                except Exception:
-                    pass
+        self.speech.close()
+        try:
+            self._mimi_ctx.__exit__(None, None, None)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ threads
     def run_ticker(self):
@@ -1172,6 +1234,8 @@ class StreamRuntime:
             except Exception:
                 traceback.print_exc(file=sys.stderr)
             next_t += max(0.0, self.tick_s)
+            if time.monotonic() > next_t:
+                self.late_ticks += 1
             if time.monotonic() - next_t > 1.0:
                 next_t = time.monotonic() + max(0.0, self.tick_s)
 
@@ -1196,6 +1260,10 @@ def main():
                     help='max queued ASR tokens drained per 80 ms tick')
     ap.add_argument('--prefix-npy', default=os.environ.get('AIDEN_PREFIX_NPY', ''),
                     help='optional .npy of prefix token ids (persona + tool schemas)')
+    ap.add_argument('--speech-backend', default=os.environ.get('AIDEN_SPEECH_BACKEND', 'cosyvoice2'),
+                    choices=('qwen3tts', 'cosyvoice2'))
+    ap.add_argument('--speech-python', default=os.environ.get('AIDEN_SPEECH_PYTHON', ''),
+                    help='interpreter for speech_worker.py; default: this one')
     ap.add_argument('--no-ticker', action='store_true')
     ap.add_argument('--selftest-wav', default=None)
     ap.add_argument('--selftest-seconds', type=float, default=0.0)
@@ -1203,6 +1271,10 @@ def main():
     ap.add_argument('--selftest-auto-tool', action='store_true')
     args = ap.parse_args()
 
+    # The speech process reads these; the server passes them to this worker as arguments.
+    os.environ['AIDEN_CV2_HOP'] = str(args.hop_tok)
+    os.environ['AIDEN_CV2_STEPS'] = str(args.steps)
+    os.environ['AIDEN_CV2_CTX'] = str(args.ctx_toks)
     rt = StreamRuntime(
         ckpt=args.ckpt, bridge_ckpt=args.bridge_ckpt,
         lora_layers=args.lora_layers, lora_r=args.lora_r, lora_alpha=args.lora_alpha,
@@ -1210,7 +1282,8 @@ def main():
         tick_s=args.tick_s, respond_thr=args.respond_thr,
         asr_tokens_per_tick=args.asr_tokens_per_tick,
         model_path=args.model, tok_table_path=args.tok_table,
-        prefix_npy=args.prefix_npy)
+        prefix_npy=args.prefix_npy, speech_backend=args.speech_backend,
+        speech_python=args.speech_python)
 
     if args.selftest_wav:
         # offline/ptt replay through the exact same tick loop: feed PCM in 32 ms
@@ -1298,7 +1371,7 @@ def main():
         elif op == 'text':
             text = str(msg.get('text', '')).strip()
             if text:
-                rt.queue_words(text.split())
+                rt.queue_words(text.split(), rev=msg.get('rev'))
                 rt.emit({'op': 'user_text', 'text': text})
         elif op == 'tool_result':
             rt.queue_tool_result(msg.get('tool') or {})
@@ -1331,25 +1404,7 @@ def main():
             # Visible to an in-flight route before we wait for its current
             # forward pass to release gpu_lock.
             rt.stop_seq = int(getattr(rt, 'stop_seq', 0)) + 1
-            with rt.gpu_lock:
-                cancelled_rid = (rt.talker_response_id or rt.public_response_id
-                                 or getattr(rt, 'last_response_id', None))
-                rt._cancel_synth()
-                rt.asr_queue.clear()
-                rt.talker_running = False
-                rt.blank_speaking_run = 0
-                rt.last_agent_frame = None
-                rt.dropping = False
-                rt.yield_run = 0
-                rt.reply_tokens = []
-                rt.silent_run = 0
-                rt.last_head_text = ''
-                rt.talker_response_id = None
-                rt.public_response_id = None
-                # Emit under the lock so a ticker cannot open a new response
-                # before the controller receives the Stop acknowledgement.
-                rt.emit({'op': 'stop_ok', 'response_id': cancelled_rid,
-                         'stop_id': msg.get('stop_id')})
+            rt.stop_reply(msg.get('stop_id'))
         elif op == 'reset':
             # Reset races with an in-flight tick otherwise: the ticker could
             # publish its old KV cache / mimi state after the reset and the new
@@ -1358,8 +1413,7 @@ def main():
             with rt.gpu_lock:
                 rt._reset_state()
                 try:
-                    rt.mimi_user.reset_streaming()
-                    rt.mimi_agent.reset_streaming()
+                    rt.mimi.reset_streaming()
                 except Exception:
                     pass
             rt.emit({'op': 'reset_ok'})

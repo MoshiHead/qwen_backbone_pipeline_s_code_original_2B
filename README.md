@@ -27,17 +27,24 @@ runtime.
 > emits floor/text/audio events), but browser E2E is not yet validated and
 > free-running speech content remains weak (see Limitations).
 
+> **Corrected pipeline.** This branch fixes the live pipeline and, by default, lets
+> Qwen3-TTS "Aiden" speak the thinker's text, because the published talker bridge does
+> not produce understandable speech. `AIDEN_SPEECH_BACKEND=cosyvoice2` selects the
+> original voice. See [CHANGES.md](CHANGES.md) for every change, the reasons and what
+> has not been tested on a GPU yet.
+
 ## Repository layout
 
 ```
 README.md
 LICENSE
-setup_venv.sh                 # create .venv, install deps, unpack codes/*.zip -> code/
-download_models.sh            # download base + external models (Qwen, CosyVoice2, Mimi, Moonshine)
+CHANGES.md                    # what this branch changes, and why
+setup_venv.sh                 # create .venv and .venv-tts (Qwen3-TTS needs its own), install deps
+download_models.sh            # download checkpoints + external models (Qwen, Qwen3-TTS, CosyVoice2, Mimi, Moonshine)
 run_model.sh                  # run the 2B 80 ms thinker on bundled sample windows
 run_server.sh                 # launch the native web server with the uploaded 2B models
-codes/training.zip            # thinker trainer / corpus builder / sequential evaluator / talker tools
-codes/inference_server.zip    # fresh server inference code + vendored CosyVoice/Moshi source
+codes/aiden_2b_training/      # thinker trainer / corpus builder / sequential evaluator / talker tools
+codes/aiden_inference/        # server inference code + vendored CosyVoice/Moshi source
 checkpoints/
   thinker/
     s2b_duplex_80ms_duplexonly_v2_step500.pt    # current duplex-only thinker (v2 on-policy step 500)
@@ -56,7 +63,7 @@ examples/
 ## Quick start
 
 ```bash
-# 1. environment + unpack code (also unpacks vendored CosyVoice/Moshi sources)
+# 1. environments (needs Python 3.12 and the system package `sox`)
 bash setup_venv.sh
 
 # 2. base + external models (all public HF repos)
@@ -83,6 +90,7 @@ free-running text plus WER / floor / response-boundary metrics and writes
 - `AIDEN_BRIDGE_CKPT=$ROOT/checkpoints/talker/cv2_bridge_2b_v1_bridge_best_pred.pt`
 - `AIDEN_WORKER_MODEL=$ROOT/models/qwen3.5-2b`
 - `AIDEN_WORKER_TOK_TABLE=$ROOT/checkpoints/talker/qwen_tok_full_2048.pt`
+- `AIDEN_SPEECH_BACKEND=qwen3tts` with `AIDEN_TTS_MODEL=$ROOT/models/qwen3-tts-0.6b`
 - `--stream-worker stream_worker_2b.py --stream-tick-s 0.08`
   (LoRA 24 / r=64 / alpha=128 read from the checkpoint)
 

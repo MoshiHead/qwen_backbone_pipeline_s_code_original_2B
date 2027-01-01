@@ -1,0 +1,12 @@
+# environments, downloaded models and results
+.venv*/
+code/
+outputs/
+checkpoints/
+models/*
+!models/cosyvoice2/
+models/cosyvoice2/*
+!models/cosyvoice2/aiden_prompt.pt
+.scratch_tts/
+__pycache__/
+*.pyc

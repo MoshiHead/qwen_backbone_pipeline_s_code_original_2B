@@ -139,7 +139,11 @@ def main():
             list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
         if not args.no_prosody:
             prosody(silence)
-    print(json.dumps({'ready': True, 'lane': args.lane,
+    gate, gate_status = None, 'not used'
+    if args.lane == 'input':
+        import speech_gate
+        gate, gate_status = speech_gate.load()
+    print(json.dumps({'ready': True, 'lane': args.lane, 'speech_gate': gate_status,
                       'asr_backend': args.asr_backend if args.lane == 'input' else None,
                       'prosody': bool(mimi is not None),
                       'warm_s': round(time.time() - t0, 2)}), flush=True)
@@ -209,6 +213,14 @@ def main():
                     print(json.dumps({'id': rid, 'vec': vector(lat) if lat.shape[1] else None}),
                           flush=True)
                     continue
+                # A click or a tone also passes the server's loudness check, and a recogniser
+                # then invents a word for it. Final transcripts start turns, so check first.
+                if op == 'asr' and gate is not None:
+                    info = gate.check(mono)
+                    if not info['speech']:
+                        print(json.dumps({'id': rid, 'text': '', 'words': [], 'vad': info,
+                                          'ms': round((time.time() - t0) * 1000, 1)}), flush=True)
+                        continue
                 if args.asr_backend == 'moonshine':
                     text = moonshine_text(mono)
                     out = {'id': rid, 'text': text,

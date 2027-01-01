@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Launch the native duplex web server using ONLY the uploaded 2B models:
-#   - 2B Qwen3.5-2B 80 ms duplex-only thinker (default: current v2 step-250 snapshot)
-#   - previous 2B PrimeCV2BridgeV3 talker bridge + 2048-d token table
-#   - external Qwen3.5-2B base, CosyVoice2 decoder, Mimi tokenizer, Moonshine ASR
+#   - 2B Qwen3.5-2B 80 ms duplex-only thinker (v2 step 500)
+#   - external Qwen3.5-2B base, Mimi tokenizer, Moonshine ASR
+# and one of two voices (AIDEN_SPEECH_BACKEND):
+#   - qwen3tts    Qwen3-TTS "Aiden" speaks the thinker's text (default)
+#   - cosyvoice2  PrimeCV2BridgeV3 + CosyVoice2, this repository's original path
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 PY="$ROOT/.venv/bin/python"
 CODE="$ROOT/code/aiden_inference"
+[ -d "$CODE" ] || CODE="$ROOT/codes/aiden_inference"     # a git clone has the source here
 [ -x "$PY" ] || { echo "run setup_venv.sh first"; exit 1; }
 [ -d "$CODE/duplex/live_5090" ] || { echo "run setup_venv.sh first"; exit 1; }
 
@@ -30,13 +33,25 @@ AIDEN_COSYVOICE2_DIR=${AIDEN_COSYVOICE2_DIR:-$ROOT/models/cosyvoice2}
 AIDEN_MOSHI_SRC=${AIDEN_MOSHI_SRC:-$CODE/vendor/personaplex}
 AIDEN_MIMI_CKPT=${AIDEN_MIMI_CKPT:-$ROOT/models/mimi/tokenizer-e351c8d8-checkpoint125.safetensors}
 AIDEN_MOONSHINE_MODEL=${AIDEN_MOONSHINE_MODEL:-$ROOT/models/moonshine-streaming-small}
-AIDEN_TTS_MODEL=${AIDEN_TTS_MODEL:-$ROOT/models/qwen3-tts}
+AIDEN_SPEECH_BACKEND=${AIDEN_SPEECH_BACKEND:-qwen3tts}
+AIDEN_TTS_MODEL=${AIDEN_TTS_MODEL:-$ROOT/models/qwen3-tts-0.6b}
+AIDEN_TTS_FALLBACK_MODEL=${AIDEN_TTS_FALLBACK_MODEL-$ROOT/models/qwen3-tts}
 AIDEN_ASR_MODEL=${AIDEN_ASR_MODEL:-$ROOT/models/whisper}
 
-for f in "$AIDEN_DUPLEX_CKPT" "$AIDEN_BRIDGE_CKPT" "$AIDEN_WORKER_TOK_TABLE" \
-         "$AIDEN_PREFIX_NPY" "$AIDEN_BOOK_C" "$AIDEN_MIMI_CKPT" \
-         "$AIDEN_COSYVOICE2_DIR/flow.pt" "$AIDEN_COSYVOICE2_DIR/hift.pt" \
-         "$AIDEN_COSYVOICE2_DIR/aiden_prompt.pt"; do
+NEED=("$AIDEN_DUPLEX_CKPT" "$AIDEN_PREFIX_NPY" "$AIDEN_BOOK_C" "$AIDEN_MIMI_CKPT")
+case "$AIDEN_SPEECH_BACKEND" in
+  qwen3tts)
+    # Qwen3-TTS needs transformers 4.57, the thinker 5.x: hence its own environment.
+    AIDEN_SPEECH_PYTHON=${AIDEN_SPEECH_PYTHON:-"$ROOT/.venv-tts/bin/python"}
+    [ -x "$AIDEN_SPEECH_PYTHON" ] || { echo "missing $AIDEN_SPEECH_PYTHON: run setup_venv.sh, or set AIDEN_SPEECH_BACKEND=cosyvoice2"; exit 1; }
+    NEED+=("$AIDEN_TTS_MODEL/config.json") ;;
+  cosyvoice2)
+    AIDEN_SPEECH_PYTHON=${AIDEN_SPEECH_PYTHON:-"$AIDEN_DUPLEX_PYTHON"}
+    NEED+=("$AIDEN_BRIDGE_CKPT" "$AIDEN_WORKER_TOK_TABLE" "$AIDEN_COSYVOICE2_DIR/flow.pt"
+           "$AIDEN_COSYVOICE2_DIR/hift.pt" "$AIDEN_COSYVOICE2_DIR/aiden_prompt.pt") ;;
+  *) echo "AIDEN_SPEECH_BACKEND must be qwen3tts or cosyvoice2"; exit 2 ;;
+esac
+for f in "${NEED[@]}"; do
   [ -e "$f" ] || { echo "missing required asset: $f (run download_models.sh; see README.md)"; exit 1; }
 done
 [ -d "$AIDEN_WORKER_MODEL" ] || { echo "missing base model: $AIDEN_WORKER_MODEL (run download_models.sh)"; exit 1; }
@@ -46,7 +61,7 @@ fi
 
 export AIDEN_ROOT AIDEN_CODE_DIR AIDEN_CACHE_DIR AIDEN_BOOK_C AIDEN_COSYVOICE_SRC \
   AIDEN_COSYVOICE2_DIR AIDEN_MOSHI_SRC AIDEN_MIMI_CKPT AIDEN_MOONSHINE_MODEL \
-  AIDEN_TTS_MODEL AIDEN_ASR_MODEL
+  AIDEN_TTS_MODEL AIDEN_TTS_FALLBACK_MODEL AIDEN_ASR_MODEL AIDEN_SPEECH_BACKEND AIDEN_SPEECH_PYTHON
 export PYTHONPATH="$CODE/duplex/live_5090:$CODE/benchmark_tools:$AIDEN_COSYVOICE_SRC:$AIDEN_COSYVOICE_SRC/third_party/Matcha-TTS:$AIDEN_MOSHI_SRC:${PYTHONPATH:-}"
 
 exec "$PY" -u "$CODE/duplex/live_5090/server.py" \

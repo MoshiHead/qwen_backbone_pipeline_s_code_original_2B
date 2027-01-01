@@ -34,6 +34,18 @@ from tavily_search import TavilySearch, WEB_SEARCH         # noqa: E402
 HERE = Path(__file__).resolve().parent
 DEFAULT_CKPT = str(ROOT / 'stage2/checkpoints/consolidated/stage2_final.pt')
 DEFAULT_DUPLEX_CKPT = '/workspace/fd_work/duplex_thinker/s37_bargefeat/ckpt_step300.pt'
+# Defaults per model. They used to be the 4B values only, so starting server.py without
+# run_server.sh paired the 4B worker, tick and LoRA size with the 2B checkpoints.
+PROFILES = {
+    '2b': {'stream_worker': 'stream_worker_2b.py', 'stream_tick_s': 0.08, 'duplex_lora_r': 64,
+           'duplex_ckpt': str(ROOT / 'checkpoints/thinker/s2b_duplex_80ms_duplexonly_v2_step500.pt'),
+           'bridge_ckpt': str(ROOT / 'checkpoints/talker/cv2_bridge_2b_v1_bridge_best_pred.pt'),
+           'worker_model': str(ROOT / 'models/qwen3.5-2b'),
+           'worker_tok_table': str(ROOT / 'checkpoints/talker/qwen_tok_full_2048.pt'),
+           'worker_prefix_npy': str(ROOT / 'data/prefix_ids.npy'),
+           'duplex_python': sys.executable},
+    '4b': {},                                  # the argparse defaults below
+}
 LOG = logging.getLogger('aiden')
 # Spoken replies are 1-3 sentences; the cap is the doc's speech safety bound.
 MAX_NEW = 200
@@ -595,6 +607,10 @@ def main():
                          'Moonshine-capable duplex python or legacy voice python')
     ap.add_argument('--tool-delay', type=float, default=0.0,
                     help='simulated tool latency so HOLD is observable')
+    ap.add_argument('--profile', choices=sorted(PROFILES), default=None,
+                    help='default paths and sizes: 2b (native engine) or 4b (legacy engine)')
+    first, _ = ap.parse_known_args()
+    ap.set_defaults(**PROFILES[first.profile or ('2b' if first.engine == 'native' else '4b')])
     args = ap.parse_args()
     # The access code is optional. Without one the demo is open to anyone who can
     # reach the port, which is the intended mode behind a private proxy URL.
