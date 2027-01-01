@@ -114,11 +114,12 @@ class TextChunker:
     def reset(self):
         self.text, self.sent, self.idle, self.pieces = '', 0, 0, 0
 
-    def update(self, full_text):
-        """Call once per tick with the whole reply so far."""
+    def update(self, full_text, waiting=False):
+        """Call once per tick with the whole reply so far. `waiting`: the writer is being
+        held back, so a tick without new text is not a pause in the sentence."""
         if full_text != self.text:
             self.text, self.idle = full_text, 0
-        else:
+        elif not waiting:
             self.idle += 1
 
     def _cut(self, buffered_s, final):

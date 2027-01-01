@@ -50,6 +50,9 @@ def runtime(backend='qwen3tts'):
     rt.talker_response_id = rt.public_response_id = None
     rt.response_seq, rt.reply_tokens, rt.silent_run, rt.last_head_text = 0, [], 0, ''
     rt.tok, rt.chunker, rt.bridge, rt.blank_id = FakeTok(), TextChunker(), None, SW.TOK_TEXT_BLANK
+    rt.silence_id, rt.prev_u, rt.no_adjacent_repeats = SW.TOK_SILENCE, SW.TOK_TEXT_BLANK, True
+    rt.max_ahead_s, rt.stop_loops, rt.turn_words = 2.5, True, []
+    rt.loop_hold = rt.paced = False
     rt.silence_user_codes = np.zeros(8, np.int16)
     rt.events = []
     rt.emit = rt.events.append
@@ -313,6 +316,100 @@ class TokenChoiceTest(unittest.TestCase):
         self.assertEqual(self.pick(7), 9)
         self.assertEqual(self.pick(PAST_BASE + 1), 7)      # after a blank the word may come again
         self.assertEqual(self.pick(7, block=False), 7)
+
+
+def likes(token):
+    """Scores of a thinker that wants to say `token`, with blank as its second choice."""
+    logits = torch.zeros(SW.TOK_SILENCE + 1)
+    logits[token], logits[SW.TOK_TEXT_BLANK] = 5.0, 3.0
+    return logits
+
+
+class PacingTest(unittest.TestCase):
+    def speaking(self, heard_later_s, backend='qwen3tts'):
+        rt = runtime(backend)
+        rt.talker_running = True
+        rt.agent_fb_q.extend([np.zeros(SW.FRAME, np.float32)] * round(heard_later_s / SW.TICK_S))
+        return rt
+
+    def test_words_wait_while_speech_is_queued_and_continue_afterwards(self):
+        rt = self.speaking(3.2)
+        self.assertEqual(rt._pick_token(likes(7)), SW.TOK_TEXT_BLANK)
+        self.assertTrue(rt.paced)
+        while len(rt.agent_fb_q) > 12:
+            rt.agent_fb_q.popleft()
+        self.assertEqual(rt._pick_token(likes(7)), 7)
+        self.assertFalse(rt.paced)
+
+    def test_requested_and_unsent_speech_count_too(self):
+        rt = self.speaking(0.0)
+        rt.reply_s_pending = 1.6
+        rt.chunker.update('one two three four')
+        self.assertAlmostEqual(rt._ahead_s(), 1.6 + 4 * rt.chunker.word_s)
+        self.assertEqual(rt._pick_token(likes(7)), SW.TOK_TEXT_BLANK)
+
+    def test_off_switch_and_bridge_backend(self):
+        rt = self.speaking(30.0)
+        rt.max_ahead_s = 0.0
+        self.assertEqual(rt._pick_token(likes(7)), 7)
+        self.assertEqual(self.speaking(30.0, 'cosyvoice2')._pick_token(likes(7)), 7)
+
+    def test_waiting_does_not_split_a_sentence(self):
+        c = TextChunker(idle_ticks=3)
+        for _ in range(20):
+            c.update('Sure', waiting=True)
+        self.assertIsNone(c.take())
+
+
+class LoopTest(unittest.TestCase):
+    class Tok:
+        def decode(self, ids, **_k):
+            return ''.join(f' w{int(i)}' for i in ids)
+
+    def write(self, tokens, **settings):
+        """Let the thinker want `tokens` one after the other, as step_tick does."""
+        rt = runtime()
+        SW._PIECES.clear()
+        self.addCleanup(SW._PIECES.clear)
+        rt.tok, rt.max_ahead_s = self.Tok(), 0.0
+        for k, v in settings.items():
+            setattr(rt, k, v)
+        rt._start_talker()
+        said = []
+        for token in tokens:
+            tu = rt.prev_u = rt._pick_token(likes(token))
+            if tu < PAST_BASE:
+                said.append(tu)
+                rt.reply_tokens.append(tu)
+                rt.chunker.update(SW.dedup_text(rt.reply_tokens, rt.tok))
+        return rt, said
+
+    def test_reply_ends_when_a_phrase_returns(self):
+        once = list(range(10, 30))
+        rt, said = self.write(once * 4)
+        self.assertEqual(said, once + once[:SW.LOOP_TOKENS - 1])
+        end = next(iter(rt.outstanding.values()))
+        self.assertEqual((end['reason'], end['text'].split()), ('loop', [f'w{i}' for i in once]))
+        spoken = ' '.join(m['text'] for m in rt.speech.sent if m['op'] == 'text')
+        self.assertEqual(spoken.split(), [f'w{i}' for i in once])
+        self.assertFalse(rt.talker_running)
+
+    def test_a_new_message_lets_it_speak_again(self):
+        once = list(range(10, 30))
+        rt, _ = self.write(once * 2)
+        self.assertEqual(rt._pick_token(likes(50)), SW.TOK_TEXT_BLANK)
+        rt._new_input([])
+        self.assertTrue(rt.loop_hold)
+        rt._new_input([3])
+        self.assertEqual(rt._pick_token(likes(10)), 10)
+
+    def test_short_repeats_are_normal_speech(self):
+        tokens = [1, 2, 3, 4, 5, 9, 1, 2, 3, 4, 5, 8, 1, 2, 3, 4, 5, 7]
+        self.assertEqual(self.write(tokens)[1], tokens)
+
+    def test_off_switch(self):
+        once = list(range(10, 30))
+        self.assertEqual(self.write(once * 3, stop_loops=False)[1], once * 3)
 
 
 class TextTest(unittest.TestCase):

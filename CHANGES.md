@@ -12,6 +12,8 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | The merged LoRA | `AIDEN_MERGE_LORA=0` |
 | The thinker's view of its own voice | `AIDEN_FEEDBACK_POLICY=sound` |
 | The rule against repeated words | `AIDEN_ADJACENT_REPEATS=allow` |
+| The limit on speech written ahead | `AIDEN_MAX_AHEAD_S=0` |
+| Ending a reply that repeats itself | `AIDEN_STOP_LOOPS=0` |
 | The date in the prompt | `AIDEN_PREFIX_DATE=keep` |
 
 ## Root causes and corrections
@@ -35,6 +37,8 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | 15 | The thinker writes no space before numbers and new sentences ("at15 degrees", "per hourIt is"), which a voice reads wrongly | Sample windows and replays | The space is put back for the page and the voice | `L/stream_worker_2b.py` `dedup_text` |
 | 16 | `setup_venv.sh` forgot packages that CosyVoice2 imports; `download_models.sh` did not fetch the Aiden checkpoints; the scripts expected `code/`, GitHub has `codes/` | The server could not start from a clone | Fixed | `setup_venv.sh`, `download_models.sh`, `run_server.sh`, `run_model.sh` |
 | 17 | Stop only cancelled the audio, so the thinker could finish its old sentence as a new reply. A message typed while Aiden spoke did not interrupt it | Code; replays | Stop tells the thinker that its reply was dropped, as after a spoken interruption. A typed message during a reply stops it first. Whether the thinker then answers it is not reliable, see "Known limits" | `L/stream_worker_2b.py` `stop_reply`, `L/native_stream.py` |
+| 18 | The thinker wrote up to three times faster than the voice can speak. Since the voice became a separate process, nothing slowed the thinker down, and the unheard speech grew without limit | First GPU run: 37 s, then 60.8 s of speech waiting. In training, words come at speaking pace | No new word while more than 2.5 s of speech is unheard; the thinker gets a blank and says the word later. These ticks do not count as a pause. `qwen3tts` only, the bridge works in step with the ticks | `L/stream_worker_2b.py` `_ahead_s`, `L/speech_client.py` |
+| 19 | The thinker went round and round through the same three sentences and never stopped. Row 2 cannot see this, because no word follows itself | First GPU run: the three rain sentences without end | When six tokens in a row come back in the same answer, the repeated start is dropped, the reply ends, and the thinker stays quiet until a new message or tool result arrives. **The cause is the model. This limits the effect and does not cure it** | `L/stream_worker_2b.py` `_is_loop`, `_end_loop` |
 
 ## Every changed file
 
@@ -42,13 +46,13 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 |---|---|
 | `L/rt_sync.py` | New. Ordered, re-entrant lock |
 | `L/speech_worker.py` | New. The voice process, with two voices: `qwen3tts` and `cosyvoice2` |
-| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken |
+| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (row 18) |
 | `L/cv2_streamer.py` | New file, old code: `CV2Streamer` moved out of `stream_worker_2b.py` unchanged |
 | `L/tts_engine.py` | Copied from the old repository. Changes: the GPU logger is optional, and the length limit follows the text |
 | `L/tts_fast.py` | Copied from the old repository unchanged |
 | `L/speech_gate.py` | Copied from the old repository. Change: uses the `silero-vad` package when `faster-whisper` is absent |
 | `L/test_realtime_fixes.py` | New. Tests for the corrections, without GPU or models |
-| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15 and 17. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay |
+| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15 and 17 to 19. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay |
 | `L/native_stream.py` | Rows 9 to 11 and 17; `/health` reports the voice and the LoRA merge |
 | `L/voice_worker.py` | Row 12 |
 | `L/server.py` | Row 14 |
@@ -81,6 +85,8 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_SPEECH_GPU` | same GPU | GPU index for the voice |
 | `AIDEN_MERGE_LORA` | `1` | Merge the LoRA (about 2.7 GB more GPU memory) |
 | `AIDEN_ADJACENT_REPEATS` | `block` | `allow` = previous behaviour |
+| `AIDEN_MAX_AHEAD_S` | `2.5` | Seconds of unheard speech after which the thinker waits; `0` = no limit |
+| `AIDEN_STOP_LOOPS` | `1` | End a reply that starts to repeat itself |
 | `AIDEN_FEEDBACK_POLICY` | `activity` with `qwen3tts`, `sound` with `cosyvoice2` | What the thinker knows about its own voice |
 | `AIDEN_PREFIX_DATE` | `auto` | `keep`, or a fixed `YYYY-MM-DD` |
 | `AIDEN_VAD_GATE` | `1` | Speech gate |
@@ -89,20 +95,23 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 
 | Check | How | Result |
 |---|---|---|
-| New tests (`test_realtime_fixes.py`) | no model | 26 of 26 pass |
+| New tests (`test_realtime_fixes.py`) | no model | 34 of 34 pass |
 | Existing tests | no model | `test_runtime_fixes` 19, `test_native_transcript` 12, `test_transcript_stream` 16 pass. `test_live_session` (11 failures) and `test_page_runtime` (1) fail exactly as in `07aa77d` |
 | LoRA merge | real weights, CPU | 45 of 45 word choices identical; 98.5 % identical choices over the whole prompt |
 | Voice understandable | real Qwen3-TTS in `speech_worker.py`, CPU, one sentence in 5 pieces | word error rate 0.00 (Moonshine) |
 | Loops | real weights, CPU, one held-out window | word error rate 1.05 to 0.32 |
 | Spoken question, answer, spoken interruption | real thinker, CPU, simulated time, stand-in voice | answers correctly; stops about 0.3 s after the user starts speaking; answers the new question with small slips |
+| Pacing and loop ending (rows 18 and 19) | real thinker, CPU, simulated time, stand-in voice: "Explain how rain forms." | the three sentences once, at speaking pace, then the reply ends after 11 s; the thinker returns to listening by itself. The next spoken question is answered badly: "The is Paris is the" |
 | CosyVoice2 in the new speech process | real weights, CPU, 36 tokens | 1.44 s of audio, complete and in order |
 | Web server, speech recognition, speech gate, Stop, typed messages | real server and Moonshine, stand-in thinker, CPU | works |
 
-**Not checked, because it needs a GPU:** time per 80 ms step, first-audio delay, GPU memory, the thinker and the voice running at the same time in real time, the `graph` mode of Qwen3-TTS in this setup, the environments on Linux, and a live conversation in the browser. Sections 11 and 14 of the notebook measure these.
+**First GPU run (RunPod, before rows 18 and 19):** 55 ms per step (median), 63 ms (95 %), limit 80 ms; no microphone frames lost; the thinker and the voice run together; spoken interruption works. It also showed rows 18 and 19. 111 steps were late; the number did not grow in the part of the log that was sent, and the cause is not known.
+
+**Not checked on a GPU yet:** rows 18 and 19, the corrected live test of the notebook, and a live conversation in the browser. First-audio delay and GPU memory are printed by Sections 11 and 14, but those lines have not been seen.
 
 ## Known limits
 
-* The thinker is an early checkpoint. It still makes wrong statements, leaves words out and starts sentences badly. It also keeps talking after the answer is complete.
+* The thinker is an early checkpoint. It still makes wrong statements, leaves words out and starts sentences badly. It also keeps talking after the answer is complete, until it repeats itself (row 19). The first answer of a conversation is usually better than the following ones.
 * A message typed while Aiden speaks stops the reply but was answered in only one of three replays: the thinker reacts to the sound of a voice. Speaking, or typing after the reply, avoids this.
 * With `qwen3tts` the thinker does not hear the content of its own speech. To hear itself it needs a voice within about 0.3 s, or training with longer delays.
 * The talker bridge is bypassed, not repaired.

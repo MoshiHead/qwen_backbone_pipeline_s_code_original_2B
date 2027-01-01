@@ -96,6 +96,7 @@ BLANK_TIMEOUT = 16           # 1.28 s at 80 ms (wall-clock match to 8x160 ms)
 SILENT_TIMEOUT = 16
 TOOL_TOKENS_PER_TICK = 2
 WIRE_CHUNK = int(0.48 * RATE)   # audio is sent to the browser in pieces of at most 480 ms
+LOOP_TOKENS = 6              # this many tokens said before in the same answer = a loop
 BRIDGE_MACRO_TICKS = 2       # 2B bridge was trained at 160 ms (4 CV2 tokens/tick)
 MAX_FLOOR_NAME = {v: k for k, v in S21.NAME_ID.items()}
 FLOORS = ['LISTEN', 'RESPOND', 'CONTINUE', 'YIELD', 'BACKCHANNEL']
@@ -172,6 +173,9 @@ class StreamRuntime:
         self.lora_on = [True]
         self.stats = deque(maxlen=1500)      # tick times, 2 minutes
         self.late_ticks = self.user_dropped = 0
+        # Seconds of speech the thinker may be ahead of what is heard; 0 = no limit.
+        self.max_ahead_s = float(os.environ.get('AIDEN_MAX_AHEAD_S', '2.5'))
+        self.stop_loops = os.environ.get('AIDEN_STOP_LOOPS', '1') != '0'
         self.no_adjacent_repeats = os.environ.get('AIDEN_ADJACENT_REPEATS', 'block') != 'allow'
         if speech_backend not in ('qwen3tts', 'cosyvoice2'):
             raise ValueError(f'unknown speech backend {speech_backend!r}')
@@ -466,6 +470,8 @@ class StreamRuntime:
         self.public_response_id = None
         self.asr_queue = ASRTokenQueue(self._tokenize_asr, self.user_start_id,
                                        self.user_end_id)
+        self.turn_words = []             # word tokens since the last new input
+        self.loop_hold = self.paced = False
         self.tool_tokens = deque()       # queued tool-envelope tokens, 4/tick
         self.tool_calls_seen = deque(maxlen=16)
         self.last_call_tick = -100
@@ -813,7 +819,65 @@ class StreamRuntime:
         if self.no_adjacent_repeats and 0 <= self.prev_u < SPECIAL_TOK_START:
             logits = logits.clone()
             logits[self.prev_u] = float('-inf')
-        return int(logits.argmax(-1).item())
+        tu = int(logits.argmax(-1).item())
+        self.paced = False
+        if tu >= SPECIAL_TOK_START:
+            return tu
+        if self.loop_hold:
+            return self._no_word(logits)
+        if self._ahead_s() > self.max_ahead_s > 0:
+            self.paced = True                            # the word comes later, not never
+            return self.blank_id
+        if self.stop_loops and self._is_loop(tu):
+            self._end_loop()
+            return self._no_word(logits)
+        self.turn_words.append(tu)
+        return tu
+
+    def _no_word(self, logits):
+        return self.blank_id if logits[self.blank_id] >= logits[self.silence_id] else self.silence_id
+
+    def _ahead_s(self):
+        """Seconds of speech written but not heard yet.
+
+        In training, words come at speaking pace. The voice is a separate process, so
+        without this limit the thinker writes up to three times faster than it can be
+        spoken: after a minute, 60 s of speech were waiting (RunPod, RTX GPU).
+        """
+        if self.speech_backend != 'qwen3tts' or not self.talker_running:
+            return 0.0                                   # the bridge works in step with the ticks
+        with self.sp_lock:
+            voiced = len(self.agent_fb_q) * TICK_S + self.reply_s_pending
+        unsent = len(self.chunker.text[self.chunker.sent:].split())
+        return voiced + unsent * self.chunker.word_s
+
+    def _is_loop(self, tu):
+        """Would `tu` complete a phrase that this answer already contains?"""
+        n, words = LOOP_TOKENS, self.turn_words
+        if len(words) < 2 * n - 1:
+            return False
+        tail = words[-(n - 1):] + [tu]
+        return any(words[i:i + n] == tail for i in range(len(words) - n + 1))
+
+    def _end_loop(self):
+        """The thinker has started to say the same thing again: end the reply here.
+
+        The checkpoint sometimes returns to sentences it has already said and never stops.
+        It stays quiet until a new message or tool result arrives.
+        """
+        print(f'[stream] loop ended at tick {self.tick_index - 1}', file=sys.stderr, flush=True)
+        self.loop_hold = True
+        keep = max(0, len(self.reply_tokens) - (LOOP_TOKENS - 1))
+        self.reply_tokens = self.reply_tokens[:keep]     # do not speak the repeated beginning
+        if self.talker_running and not self.dropping:
+            self.chunker.update(dedup_text(self.reply_tokens, self.tok))
+            self._finish_talker(self.tick_index - 1, reason='loop')
+
+    def _new_input(self, ids):
+        """A new message or tool result: the thinker may speak again."""
+        if ids:
+            self.loop_hold = False
+            self.turn_words.clear()
 
     def step_tick(self):
         if not self.ready:
@@ -847,6 +911,7 @@ class StreamRuntime:
                 pre_ids.append(('kind2', self.tool_tokens.popleft()))
         pre_id_list = [i for _, i in pre_ids]
         self._unmute_for_new_message(pre_id_list)
+        self._new_input(pre_id_list)
 
         # runtime state from predicted resp_ctrl / floor / previous token
         if self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)):
@@ -1007,7 +1072,7 @@ class StreamRuntime:
         if is_text_tok:
             self.blank_speaking_run = 0
             self.talker_idle = 0
-        else:
+        elif not self.paced:                             # waiting for the voice is not a pause
             self.blank_speaking_run += 1
             self.talker_idle += 1
         if not self.talker_running and is_text_tok and not self.dropping:
@@ -1020,7 +1085,7 @@ class StreamRuntime:
         t_br = time.perf_counter()
         if self.talker_running and not self.dropping:
             if self.speech_backend == 'qwen3tts':
-                self.chunker.update(dedup_text(self.reply_tokens, self.tok))
+                self.chunker.update(dedup_text(self.reply_tokens, self.tok), waiting=self.paced)
                 self._speak_text(t)
             else:
                 # The 2B bridge was trained on 160 ms steps: two 80 ms thinker ticks each.
