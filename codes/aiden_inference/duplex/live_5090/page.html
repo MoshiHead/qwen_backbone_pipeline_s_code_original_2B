@@ -1,0 +1,302 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Aiden — live duplex</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ :root{--bg:#0a0c10;--fg:#e9edf4;--dim:#6f7a8d;--acc:#5b8cff;--warn:#ffb454}
+ body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,sans-serif}
+ #app{max-width:780px;margin:0 auto;padding:28px 22px;display:flex;flex-direction:column;height:94vh}
+ h1{font-size:15px;font-weight:600;letter-spacing:.02em;margin:0 0 4px}
+ #hud{font:11.5px ui-monospace,Consolas,monospace;color:var(--dim);margin-bottom:14px}
+ #log{flex:1;overflow:auto;padding-right:6px}
+ .u{margin:0 0 10px;color:#9fb4d8}
+ .a{margin:0 0 14px}
+ .t{color:var(--dim);font:12px ui-monospace,Consolas,monospace;margin:12px 0 4px}
+ .sys{color:var(--dim);font-size:12px;margin:8px 0}
+ #row{display:flex;gap:10px;margin-top:14px}
+ textarea{flex:1;height:52px;background:transparent;color:var(--fg);border:1px solid #1c222e;
+   border-radius:13px;padding:12px 14px;font:inherit;resize:none;outline:none}
+ button{background:transparent;color:var(--acc);border:1px solid #233050;border-radius:13px;
+   padding:12px 16px;font:inherit;cursor:pointer}
+ button.on{border-color:var(--warn);color:var(--warn)}
+ #st{font-size:12px;color:var(--dim);margin-top:8px;display:flex;gap:14px;flex-wrap:wrap}
+ .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#2a3140;margin-right:6px}
+ .dot.live{background:#3ecf8e}.dot.thk{background:var(--warn)}.dot.spk{background:var(--acc)}
+ #vid{width:320px;height:320px;border-radius:14px;background:#0d1016;display:none;margin:0 0 14px}
+</style></head><body><div id="app">
+<h1>Aiden · live duplex</h1>
+<div id="hud">Wear headphones. Try “search the web for…” or /search. The weather demo uses mock data.</div>
+<canvas id="vid" width="512" height="512"></canvas>
+<div id="log"></div>
+<div id="row"><textarea id="t" placeholder="Type, or just talk"></textarea>
+<button id="mic">Enable mic</button><button id="s">Send</button><button id="b" title="Stop Aiden">Stop</button></div>
+<div id="st"><span><i class="dot" id="d"></i><span id="state">connecting</span></span>
+<span id="lat"></span></div>
+</div>
+<script>
+const log=document.getElementById('log'), hud=document.getElementById('hud'),
+      vid=document.getElementById('vid'), vctx=vid.getContext('2d'),
+      stEl=document.getElementById('state'), dot=document.getElementById('d'),
+      latEl=document.getElementById('lat');
+let ws=null, ac=null, playhead=0, chain=Promise.resolve(), stopped=0, current=0, retry=0, retryTimer=0;
+const sources=new Map();
+const playbackResponses=new Map();
+const userRows=new Map();
+const partialRows=new Map();
+let partialRid=null, latestResponse=0;
+let micNode=null, micStream=null;
+
+function add(c,t){const d=document.createElement('div');d.className=c;d.textContent=t;
+  log.appendChild(d);log.scrollTop=log.scrollHeight;}
+function userRow(rev){
+  let d=userRows.get(rev);
+  if(!d){d=document.createElement('div');d.className='u';log.appendChild(d);userRows.set(rev,d);}
+  return d;
+}
+function finishUserRow(rev,text){
+  let d=userRows.get(rev);
+  if(d){userRows.delete(rev);}
+  else{d=document.createElement('div');d.className='u';log.appendChild(d);}
+  d.style.opacity='';d.textContent='you: '+text;log.scrollTop=log.scrollHeight;
+}
+function clearUserRows(){
+  for(const d of userRows.values())d.remove();
+  userRows.clear();
+}
+function clearPartialRows(){
+  for(const d of partialRows.values())d.remove();
+  partialRows.clear();
+  partialRid=null;
+}
+function clearPartialBelow(rid){
+  if(rid==null)return;
+  for(const [r,d] of partialRows){
+    if(r!=null&&r<rid){d.remove();partialRows.delete(r);}
+  }
+  if(partialRid!=null&&partialRid<rid)partialRid=null;
+}
+function noteResponse(rid){
+  if(rid==null)return true;
+  if(rid<latestResponse)return false;
+  latestResponse=rid;
+  return true;
+}
+function toolEvent(m){
+  if(m.name!=='web_search'){add('t',`tool ${m.stage} · ${m.name} ${JSON.stringify(m.args||m.result)}`);return;}
+  if(m.stage==='pending'){add('t','Tavily searching · '+m.args.query);return;}
+  if(m.result.status!=='ok'){add('t','Tavily · '+(m.result.reason||'No results'));return;}
+  const row=document.createElement('div');row.className='t';row.textContent='Tavily sources:';
+  for(const source of m.result.results){
+    const url=new URL(source.url);
+    if(!['https:','http:'].includes(url.protocol))continue;
+    const a=document.createElement('a');a.href=url.href;a.textContent=source.title;
+    a.target='_blank';a.rel='noopener noreferrer';a.style.color='var(--acc)';
+    row.append(document.createElement('br'),a);
+  }
+  log.appendChild(row);log.scrollTop=log.scrollHeight;
+}
+function setState(s){stEl.textContent=s;dot.className='dot '+(s==='listening'?'live':
+  s==='thinking'||s==='hold'?'thk':s==='speaking'?'spk':'');}
+function ctx(){if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});return ac;}
+function send(data){if(ws?.readyState===1)ws.send(JSON.stringify(data));}
+function stopAudio(epoch){
+  stopped=Math.max(stopped,epoch);
+  for(const [s, entry] of sources){if(entry.epoch>stopped)continue;
+    clearTimeout(entry.timer);sources.delete(s);try{s.stop()}catch(e){}}
+  playbackResponses.clear();
+  playhead=0;
+}
+function respState(rid){
+  let r=playbackResponses.get(rid);
+  if(!r){r={pending:0,done:false,epoch:null};playbackResponses.set(rid,r);}
+  return r;
+}
+function maybeDrained(rid){
+  if(rid==null)return;
+  const r=playbackResponses.get(rid);
+  if(!r||!r.done||r.pending>0)return;
+  playbackResponses.delete(rid);
+  send({type:'playback_drained',response_id:rid,epoch:r.epoch??current});
+}
+function responseDone(m){
+  const rid=m.response_id;
+  if(rid==null)return;
+  const r=respState(rid);
+  if(m.epoch!=null)r.epoch=m.epoch;
+  r.done=true;
+  maybeDrained(rid);
+}
+
+function drawJpeg(u8){
+  vid.style.display='block';
+  const blob=new Blob([u8],{type:'image/jpeg'});
+  createImageBitmap(blob).then(b=>{vctx.drawImage(b,0,0,512,512);b.close();}).catch(()=>{});
+}
+function playPcm24(u8, epoch, rid){
+  if(u8.length<2)return;
+  const ep=(epoch==null?current:epoch);
+  if(ep<=stopped)return;
+  const c=ctx(); if(c.state==='suspended'){c.resume().catch(()=>{});}
+  if(c.state!=='running')return;
+  if(u8.byteOffset%2){u8=u8.slice();}
+  const i16=new Int16Array(u8.buffer,u8.byteOffset,Math.floor(u8.byteLength/2));
+  const f=new Float32Array(i16.length);
+  for(let i=0;i<i16.length;i++)f[i]=i16[i]/32768;
+  const b=c.createBuffer(1,f.length,24000); b.copyToChannel(f,0);
+  const s=c.createBufferSource(); s.buffer=b; s.connect(c.destination);
+  // Keep a small jitter reserve: CosyVoice2 chunks arrive every 480 ms and a
+  // single synthesis spike used to underrun a 30 ms lead.
+  const t=Math.max(c.currentTime+0.15,playhead); s.start(t); playhead=t+b.duration;
+  if(rid!=null){const r=respState(rid);r.epoch=ep;r.pending++;}
+  sources.set(s,{epoch:ep,timer:null,responseId:rid});
+  s.onended=()=>{
+    sources.delete(s);s.disconnect();
+    if(rid!=null){
+      const r=playbackResponses.get(rid);
+      if(r){r.pending=Math.max(0,r.pending-1);maybeDrained(rid);}
+    }
+  };
+}
+function handleBinary(buf){
+  const u8=new Uint8Array(buf);
+  if(u8.length<52)return;
+  if(String.fromCharCode(u8[0],u8[1],u8[2],u8[3])!=='ADAV')return;
+  const epoch=new DataView(u8.buffer,u8.byteOffset+4,4).getUint32(0,true);
+  if(epoch<=stopped)return;
+  const p=u8.subarray(8);
+  if(String.fromCharCode(p[0],p[1],p[2],p[3])!=='AV01')return;
+  const dv=new DataView(p.buffer,p.byteOffset,p.byteLength);
+  const jl=dv.getUint32(24,true), pl=dv.getUint32(28,true);
+  if(44+jl+pl>p.length)return;
+  drawJpeg(p.subarray(44,44+jl));
+  playPcm24(p.subarray(44+jl,44+jl+pl));
+}
+function connect(){
+  const sock=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+  ws=sock;
+  sock.binaryType='arraybuffer';
+  sock.onopen=()=>{
+    if(ws!==sock)return;
+    retry=0;current=0;stopped=0;playhead=0;latestResponse=0;
+    playbackResponses.clear();setState('listening');
+  };
+  sock.onclose=()=>{
+    if(ws!==sock)return;
+    clearPartialRows();clearUserRows();stopAudio(current);playbackResponses.clear();
+    clearTimeout(retryTimer);
+    if(micNode){try{micNode.disconnect();}catch(e){}micNode=null;}
+    if(micStream){micStream.getTracks().forEach(t=>t.stop());micStream=null;}
+    document.getElementById('mic').textContent='Enable mic';
+    setState('disconnected');
+    // Recover by itself after a proxy idle timeout, laptop sleep or server restart,
+    // instead of sitting on "disconnected" until the page is reloaded by hand.
+    const wait=Math.min(15000,1000*Math.pow(2,retry++));
+    retryTimer=setTimeout(connect,wait);
+  };
+  sock.onerror=()=>{if(ws===sock)setState('error');};
+  sock.onmessage=async ev=>{
+    if(ws!==sock)return;
+    if(ev.data instanceof ArrayBuffer){handleBinary(ev.data);return;}
+    const m=JSON.parse(ev.data);
+    current=Math.max(current,m.epoch||0);
+    if(m.type==='state'){setState(m.state);}
+    else if(m.type==='user'){finishUserRow(m.rev??0,m.text);if(m.asr_ms)latEl.textContent='asr '+m.asr_ms+'ms';}
+    else if(m.type==='user_partial'){
+      const rev=m.rev??0;
+      if(!m.text){const d=userRows.get(rev);if(d){d.remove();userRows.delete(rev);}return;}
+      const d=userRow(rev);d.style.opacity='0.65';d.textContent='you: '+m.text;log.scrollTop=log.scrollHeight;
+    }
+    else if(m.type==='stream_audio'){
+      if(!noteResponse(m.response_id))return;
+      const u8=Uint8Array.from(atob(m.b64),ch=>ch.charCodeAt(0));
+      playPcm24(u8,m.epoch,m.response_id);
+    }
+    else if(m.type==='generation_done'){
+      if(!noteResponse(m.response_id))return;
+      responseDone(m);
+    }
+    else if(m.type==='stream_error'){
+      if(!noteResponse(m.response_id))return;
+      add('sys','Audio error: '+(m.message||m.reason||'synthesis failed'));
+    }
+    else if(m.type==='partial'){
+      if(!noteResponse(m.response_id))return;
+      const rid=m.response_id??null;
+      if(rid!=null){
+        if(partialRid!=null&&rid<partialRid)return;
+        if(partialRid!=null&&rid>partialRid)clearPartialBelow(rid);
+        partialRid=Math.max(partialRid??rid,rid);
+      }
+      let d=partialRows.get(rid);
+      if(!d){d=document.createElement('div');d.className='a';log.appendChild(d);partialRows.set(rid,d);}
+      d.textContent=m.text;log.scrollTop=log.scrollHeight;
+    }
+    else if(m.type==='reply'){
+      if(!noteResponse(m.response_id))return;
+      const rid=m.response_id??null;
+      if(rid!=null){
+        if(partialRid!=null&&rid<partialRid)return;
+        if(partialRid!=null&&rid>partialRid)clearPartialBelow(rid);
+      }
+      const d=partialRows.get(rid);
+      if(d){d.textContent=m.text;partialRows.delete(rid);if(partialRid===rid)partialRid=null;}
+      else add('a',m.text);
+    }
+    else if(m.type==='ctrl'){hud.textContent=`ctrl ${m.control} · prefill ${m.prefill_ms}ms`;}
+    else if(m.type==='latency'){latEl.textContent=`ttft ${m.ttft_ms}ms · ${m.decode_p50}ms/tok · ${m.tokens} tok · ${m.prompt_tokens} ctx`;}
+    else if(m.type==='tool'){toolEvent(m);}
+    else if(m.type==='floor'){
+      const label=m.provisional?'Prosody suggestion: '+m.control:
+        m.source==='acknowledgment only'?'Backchannel · no reply':m.control+' · '+m.source;
+      add('sys',label+(m.ms!=null?' · '+m.ms+' ms':''));
+    }
+    else if(m.type==='error'){add('sys',m.message);}
+    else if(m.type==='cancel'){clearUserRows();clearPartialRows();stopAudio(m.epoch);add('sys','Playback stopped · '+m.reason);}
+    else if(m.type==='audio'){chain=chain.then(()=>play(m)).catch(e=>add('sys','Audio: '+e.message));}
+  };
+}
+async function play(m){
+  if(m.epoch<=stopped)return;
+  const c=ctx();const u=Uint8Array.from(atob(m.b64),ch=>ch.charCodeAt(0));
+  const ab=await c.decodeAudioData(u.buffer);
+  if(m.epoch<=stopped)return;
+  if(c.state!=='running'){add('sys','Click Enable mic or Send to enable audio.');return;}
+  const s=c.createBufferSource();s.buffer=ab;s.connect(c.destination);
+  const t=Math.max(c.currentTime+0.035,playhead);s.start(t);playhead=t+ab.duration;
+  const report=type=>send({type,seq:m.seq,epoch:m.epoch});
+  const timer=setTimeout(()=>{if(m.epoch<=stopped)return;
+    report('playing');add('a',m.text);setState('speaking');
+  },Math.max(0,(t-c.currentTime)*1000));
+  sources.set(s,{epoch:m.epoch,timer});
+  s.onended=()=>{sources.delete(s);s.disconnect();if(m.epoch>stopped)report('played');};
+}
+async function startMic(){
+  try{
+    if(micStream)return;
+    const micCtx=ctx();await micCtx.resume();
+    if(micNode){try{micNode.disconnect();}catch(e){}micNode=null;}
+    micStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,
+      noiseSuppression:true,autoGainControl:true,channelCount:1}});
+    const src=micCtx.createMediaStreamSource(micStream);
+    if(micCtx.sampleRate!==16000)throw new Error('16 kHz browser audio is required');
+    micNode=micCtx.createScriptProcessor(512,1,1);
+    micNode.onaudioprocess=e=>{
+      const f=e.inputBuffer.getChannelData(0);
+      const pcm=new Int16Array(f.length);
+      for(let i=0;i<f.length;i++)pcm[i]=Math.max(-1,Math.min(1,f[i]))*32767;
+      if(ws&&ws.readyState===1)ws.send(pcm.buffer);
+    };
+    src.connect(micNode);micNode.connect(micCtx.destination);
+    document.getElementById('mic').textContent='Mic live';
+  }catch(e){add('sys','mic blocked: '+e.message);}
+}
+document.getElementById('mic').onclick=startMic;
+document.getElementById('s').onclick=async()=>{const t=document.getElementById('t');
+  if(ws?.readyState!==1){add('sys','Server not connected.');return;}
+  await ctx().resume();
+  const v=t.value.trim();if(!v)return;t.value='';add('u','you: '+v);
+  send({type:'text',text:v});};
+document.getElementById('t').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.getElementById('s').click();}});
+document.getElementById('b').onclick=()=>{clearPartialRows();stopAudio(current);send({type:'stop'});setState('listening');};
+connect();
+</script></body></html>
