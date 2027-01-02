@@ -3,7 +3,9 @@
     python -m unittest test_realtime_fixes -v
 """
 import base64
+import os
 import re
+import sys
 import threading
 import time
 import unittest
@@ -21,7 +23,7 @@ import stream_worker_2b as SW
 import rt_sync
 from base_answer import BaseAnswer
 from rt_sync import FairLock, Gaps
-from speech_client import TextChunker, VoicePace, speech_seconds
+from speech_client import SpeechClient, TextChunker, VoicePace, speech_seconds
 
 PAST_BASE = SW.SPECIAL_TOK_START
 
@@ -81,7 +83,8 @@ def runtime(backend='qwen3tts'):
     rt.user_end_id, rt.tool_end_id, rt.tool_tokens, rt.reply_pause = 77, 78, deque(), 0
     rt.writer, rt.go, rt.next_question, rt.armed_tick = None, False, None, 0
     rt.silence_user_codes = np.zeros(8, np.int16)
-    rt.pace, rt.verbose, rt.voice_ticks = None, False, {'speech': 0, 'silent': 0, 'pauses': 0}
+    rt.pace, rt.verbose, rt.voice_ticks = None, False, {'speech': 0, 'silent': 0, 'pauses': 0, 'holes': 0}
+    rt.piece_open = False
     rt.voice_speed, rt.events = deque(maxlen=200), []
     rt.emit = rt.events.append
     return rt
@@ -224,6 +227,224 @@ class SpeechWorkerTest(unittest.TestCase):
         y = W.trim_silence(x)
         self.assertAlmostEqual(len(y) / 24000, 1.09, places=2)
         self.assertEqual(len(W.trim_silence(np.zeros(4800, np.float32))), 0)
+
+
+class SpeechStreamTest(unittest.TestCase):
+    """AIDEN_SPEECH_STREAM=1: a piece is played while the rest of it is made."""
+    FRAME = 1920
+
+    class Engine:
+        """Makes one 80 ms frame after the other, like Qwen3-TTS. `wrong` is added to early audio."""
+        def __init__(self, wav, clock, frame_s=0.039, decode_s=0.015, wrong=0.0):
+            self.wav, self.clock, self.frame_s, self.decode_s, self.wrong = wav, clock, frame_s, decode_s, wrong
+            self.decoded, self.at_frame, self.decode_fails, self.exact, self.rounding = [], lambda n: None, False, False, 0.0
+
+        def synthesize(self, text, on_frame=None):
+            n = len(self.wav) // SpeechStreamTest.FRAME
+            for i in range(1, n + 1):
+                self.clock[0] += self.frame_s
+                self.at_frame(i)
+                if on_frame:
+                    on_frame(list(range(i)))
+            self.clock[0] += self.decode_s
+            return [self.wav], W.RATE
+
+        def decode(self, frames):
+            if self.decode_fails:
+                raise RuntimeError('no memory')
+            self.clock[0] += self.decode_s
+            self.decoded.append(len(frames))
+            return self.wav[:len(frames) * SpeechStreamTest.FRAME] + self.wrong + self.rounding
+
+        def make_exact(self):
+            self.exact, self.rounding = True, 0.0
+
+    @staticmethod
+    def speech(*parts, seed=0):
+        """Noise and silence, in seconds: speech(0.1, -0.3) is 0.1 s of sound, then 0.3 s of silence."""
+        rng = np.random.default_rng(seed)
+        x = np.concatenate([(0.15 if s > 0 else 0.0005) * rng.standard_normal(round(abs(s) * W.RATE)) for s in parts])
+        return x[:len(x) // 1920 * 1920].astype(np.float32)
+
+    def worker(self, wav, **settings):
+        clock, out = [100.0], []
+        test = self
+
+        class Backend(W.Qwen3Backend):
+            class Cancelled(Exception):
+                pass
+
+            def __init__(self, is_cancelled):
+                self.is_cancelled, self.info, self.stream, self.stream_note = is_cancelled, {}, True, 'on'
+                self.engine = test.Engine(wav, clock, **settings)
+        w = W.SpeechWorker(Backend, lambda m: out.append({**m, 'at': clock[0]}))
+        patch = mock.patch.object(W.time, 'perf_counter', lambda: clock[0])
+        patch.start()
+        self.addCleanup(patch.stop)
+        return w, out, clock
+
+    @staticmethod
+    def pcm(out):
+        return np.concatenate([np.frombuffer(base64.b64decode(m['b64']), '<i2') for m in out if m['op'] == 'audio'])
+
+    def say(self, w, text='Rain is likely.', last=False, n=1):
+        w.handle({'op': 'text', 'gen': 1, 'rid': 5, 'n': n, 'text': text, 'last': last})
+
+    SHAPES = [(-0.16, 2.0, -0.3), (1.4,), (-0.3, 0.5, -0.12, 0.6, -0.5, 1.2, -0.4), (0.3, -0.9, 0.8, -0.05),
+              (-0.08, 0.2, -0.1), (-0.5, 4.5, -0.2), (-1.0,), (0.02, -0.4, 1.0, -0.002)]
+
+    def test_the_parts_are_the_same_audio_as_the_whole_piece(self):
+        for seed, shape in enumerate(self.SHAPES):
+            for text, last in (('of France is Paris.', False), ('of France is Paris.', True), ('usually because', False)):
+                wav = self.speech(*shape, seed=seed)
+                w, out, _ = self.worker(wav)
+                self.say(w, text, last)
+                w.backend.stream = False
+                whole, old = len(out), []
+                w.emit = old.append
+                self.say(w, text, last)
+                with self.subTest(shape=shape, text=text, last=last):
+                    self.assertEqual(bool(whole), bool(old))
+                    if whole:
+                        np.testing.assert_array_equal(self.pcm(out), self.pcm(old))
+                        self.assertEqual([m['part'] for m in out], list(range(1, whole + 1)))
+                        self.assertEqual([bool(m.get('end')) for m in out], [False] * (whole - 1) + [True])
+                        self.assertAlmostEqual(out[-1]['total'], len(self.pcm(old)) / W.RATE, places=3)
+
+    def play(self, out):
+        """(when the first sound came, seconds of silence because the next part was late)"""
+        sounds = [m for m in out if m['op'] == 'audio']
+        end = first = sounds[0]['at']
+        late = 0.0
+        for m in sounds:
+            late += max(0.0, m['at'] - end)
+            end = max(end, m['at']) + m['dur']
+        return first - 100.0, late
+
+    def test_it_is_heard_much_earlier_and_without_a_hole(self):
+        for shape in ((-0.16, 2.0, -0.3), (-0.3, 0.5, -0.12, 0.6, -0.3, 1.2, -0.4), (-0.1, 6.0, -0.2)):
+            w, out, clock = self.worker(self.speech(*shape))
+            self.say(w)
+            first, late = self.play(out)
+            with self.subTest(shape=shape):
+                self.assertLess(first, 0.5)
+                self.assertGreater(clock[0] - 100.0, 2 * first)
+                self.assertEqual(late, 0.0)
+                self.assertLessEqual(len(w.backend.engine.decoded), 9)        # each one costs GPU time
+
+    def test_a_slower_voice_waits_longer_and_a_too_slow_one_is_not_streamed(self):
+        wav = self.speech(-0.16, 3.0, -0.3)
+        firsts = []
+        for frame_s in (0.039, 0.055, 0.065):
+            w, out, _ = self.worker(wav, frame_s=frame_s)
+            self.say(w)
+            first, late = self.play(out)
+            firsts.append(first)
+            self.assertEqual(late, 0.0, frame_s)
+        self.assertEqual(firsts, sorted(firsts))
+        w, out, _ = self.worker(wav, frame_s=0.09)
+        self.say(w)
+        self.assertEqual([m['part'] for m in out], [1])
+        self.assertTrue(out[0]['end'])
+
+    def test_stop_in_the_middle_of_a_piece(self):
+        w, out, clock = self.worker(self.speech(3.0))
+        w.backend.engine.at_frame = lambda n: n == 20 and w.put({'op': 'cancel', 'gen': 2})
+        self.say(w)
+        w.handle({'op': 'finish', 'gen': 1, 'rid': 5})
+        self.assertTrue(out)                                 # it had begun
+        self.assertTrue(all(m['at'] < 100.0 + 20 * 0.039 + 0.2 and not m.get('end') for m in out))
+
+    def test_a_failing_decoder_does_not_cost_the_piece(self):
+        wav = self.speech(-0.1, 2.0, -0.2)
+        w, out, _ = self.worker(wav)
+        w.backend.engine.decode_fails = True
+        self.say(w)
+        np.testing.assert_array_equal(self.pcm(out), np.rint(W.trim_silence(wav, keep_end_s=0.2) * 32767))
+        self.assertIn('no memory', w.backend.stream_note)
+        self.assertFalse(w.backend.stream)
+
+    def test_audio_that_differs_switches_it_off(self):
+        w, out, _ = self.worker(self.speech(-0.1, 2.0, -0.2), wrong=0.05)
+        w.backend._check_stream()                            # at start-up, before anyone listens
+        self.assertFalse(w.backend.stream)
+        self.assertEqual(out, [])
+        self.say(w)
+        self.assertNotIn('part', out[0])                     # the old way
+
+    def test_rounding_is_cured_and_not_tolerated(self):
+        w, out, _ = self.worker(self.speech(-0.1, 2.0, -0.2))
+        engine = w.backend.engine
+        for at_start, rounding in ((True, 0.01), (True, 0.03), (False, 0.03)):
+            engine.exact, engine.rounding, w.backend.stream = False, rounding, True
+            if at_start:
+                w.backend._check_stream()
+                self.assertEqual(w.backend.stream_note, 'on (diff 0.0000, float32)')
+            else:
+                self.say(w)
+            self.assertTrue(engine.exact and w.backend.stream)
+            self.say(w)
+            self.assertEqual(out[-1]['diff'], 0.0)
+        engine.exact, engine.rounding = False, 0.001         # too small to matter
+        w.backend._check_stream()
+        self.assertEqual((engine.exact, w.backend.stream_note), (False, 'on (diff 0.0010)'))
+
+    def test_the_real_start_up_and_a_piece(self):
+        """The constructor as it is, only the model is replaced."""
+        for broken in (False, True):
+            clock, out = [100.0], []
+            engine = self.Engine(self.speech(-0.16, 2.0, -0.3), clock)
+            engine.load, engine.Cancelled = lambda: {'tts_model': 'x'}, KeyError
+            if broken:
+                engine.synthesize, whole = mock.Mock(side_effect=AttributeError('another version')), engine.synthesize
+            fake = SimpleNamespace(candidates_from_env=lambda: ['x'], TTSEngine=lambda *a, **k: engine)
+            with mock.patch.dict(sys.modules, tts_engine=fake), mock.patch.dict(os.environ, AIDEN_SPEECH_STREAM='1'), \
+                    mock.patch.object(W.time, 'perf_counter', lambda: clock[0]):
+                w = W.SpeechWorker(W.Qwen3Backend, lambda m: out.append({**m, 'at': clock[0]}))
+                self.assertEqual(w.backend.info['stream'][:3], 'off' if broken else 'on ')
+                if broken:
+                    engine.synthesize = whole
+                self.say(w)
+            self.assertEqual(len(out) > 1, not broken)
+            self.assertEqual({m['op'] for m in out}, {'audio'})
+
+    def test_the_switch(self):
+        engine = SimpleNamespace(load=lambda: {}, Cancelled=ValueError)
+        fake = SimpleNamespace(candidates_from_env=lambda: ['x'], TTSEngine=lambda *a, **k: engine)
+        with mock.patch.dict(sys.modules, tts_engine=fake), mock.patch.object(W.Qwen3Backend, '_check_stream') as check:
+            for value, on in (('0', False), ('1', True), ('', False)):
+                with mock.patch.dict(os.environ, AIDEN_SPEECH_STREAM=value):
+                    self.assertEqual(W.Qwen3Backend(lambda: False).stream, on)
+        check.assert_called_once()
+        for set_to, default, want in ((None, '1', '1'), ('', '1', '1'), ('0', '1', '0'), ('1', '0', '1')):
+            with mock.patch('speech_client.subprocess.Popen') as popen, \
+                    mock.patch.dict(os.environ, {} if set_to is None else {'AIDEN_SPEECH_STREAM': set_to}):
+                popen.return_value.stdout = []
+                client = SpeechClient('qwen3tts', 'python', lambda m: None, settings={'AIDEN_SPEECH_STREAM': default})
+                client.closing = True
+            self.assertEqual(popen.call_args.kwargs['env']['AIDEN_SPEECH_STREAM'], want)
+
+    def test_the_thinker_hears_the_parts_in_order_and_counts_them(self):
+        wav = self.speech(-0.16, 3.0, -0.3)
+        w, out, _ = self.worker(wav)
+        self.say(w)
+        rt = runtime()
+        rt.pace = VoicePace()
+        rt.outstanding, rt.talker_started = {5: {}}, {5: 0.0}
+        rt.pace.asked((5, 1), 2.5, 0.0)
+        rt.pace.asked((5, 2), 1.0, 0.0)
+        heard = 0.0
+        for m in out:
+            rt._on_speech({**m, 'gen': rt.synth_gen})
+            heard += m['dur']
+            self.assertAlmostEqual(rt.reply_s_pending, 1.0 + (0 if m.get('end') else max(0.0, 2.5 - heard)), places=2)
+            self.assertEqual(rt.talker_started, {})
+        self.assertEqual(len(rt.voice_speed), 1)             # one piece, not one per part
+        self.assertAlmostEqual(rt.voice_speed[0][1], heard, places=2)
+        got = np.concatenate([*rt.agent_fb_q, rt._agent_pcm_rem]) * 32768
+        np.testing.assert_array_equal(np.rint(got), self.pcm(out))
+        shown = np.concatenate([np.frombuffer(base64.b64decode(e['b64']), '<i2') for e in rt.events])
+        np.testing.assert_array_equal(shown, self.pcm(out))
 
 
 class SpeechEventsTest(unittest.TestCase):
@@ -686,7 +907,14 @@ class MeasuredPaceTest(unittest.TestCase):
             steps(6, [frame] * 4)                            # 4 heard, 2 silent
             rt.outstanding = {}
             steps(5)                                         # the answer is over
-        self.assertEqual(rt.voice_ticks, {'speech': 9, 'silent': 5, 'pauses': 2})
+            self.assertEqual(rt.voice_ticks, {'speech': 9, 'silent': 5, 'pauses': 2, 'holes': 0})
+            rt.outstanding, sound = {2: {}}, np.ones(SW.FRAME * 2, '<i2')
+            part = {'op': 'audio', 'gen': 0, 'rid': 2, 'n': 1, 'b64': base64.b64encode(sound.tobytes()).decode()}
+            rt._on_speech({**part, 'part': 1})
+            steps(5)                                         # 2 heard, then the next part is 3 steps late
+            rt._on_speech({**part, 'part': 2, 'end': True, 'total': 0.32})
+            steps(4)                                         # 2 heard, and 2 before the next piece
+            self.assertEqual(rt.voice_ticks, {'speech': 13, 'silent': 10, 'pauses': 4, 'holes': 3})
 
     def test_what_was_heard_of_a_cut_answer(self):
         c = TextChunker(pace=VoicePace())

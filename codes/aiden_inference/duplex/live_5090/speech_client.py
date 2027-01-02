@@ -16,8 +16,9 @@ from pathlib import Path
 class SpeechClient:
     """Starts the speech process and forwards its events to `on_event` (reader thread)."""
 
-    def __init__(self, backend, python, on_event, max_restarts=3):
+    def __init__(self, backend, python, on_event, max_restarts=3, settings=None):
         self.backend, self.python, self.on_event = backend, python, on_event
+        self.settings = settings or {}                # defaults: a variable that is set wins
         self.max_restarts, self.restarts = max_restarts, 0
         self.ready = threading.Event()
         self.info, self.proc, self.closing = {}, None, False
@@ -26,7 +27,7 @@ class SpeechClient:
 
     def _spawn(self):
         self.ready.clear()
-        env = os.environ.copy()
+        env = {**self.settings, **{k: v for k, v in os.environ.items() if v or k not in self.settings}}
         gpu = env.get('AIDEN_SPEECH_GPU', '').strip()
         if gpu:                                       # optional second GPU for the voice
             env['CUDA_VISIBLE_DEVICES'] = gpu
@@ -132,6 +133,13 @@ class VoicePace:
 
     def asked(self, key, seconds, now):
         self.waiting.append([key, seconds, now])
+
+    def partly(self, key, seconds, now):
+        """The first `seconds` of a piece are here, the rest is being made."""
+        while self.waiting and self.waiting[0][0] != key and any(w[0] == key for w in self.waiting):
+            self.waiting.popleft()
+        if self.waiting and self.waiting[0][0] == key:
+            self.waiting[0][1:] = [max(0.0, self.waiting[0][1] - seconds), now - self.slower * 0.25]
 
     def arrived(self, key, seconds, work_s, now):
         """The voice works in order: everything before this piece is done as well."""

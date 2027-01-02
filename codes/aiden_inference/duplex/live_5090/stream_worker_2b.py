@@ -213,7 +213,8 @@ class StreamRuntime:
         self.trace = StepTrace(self.tick_s) if os.environ.get('AIDEN_STEP_TRACE', '1') != '0' else None
         self.step_parts = {}
         self.voice_speed = deque(maxlen=200)     # (ms of work, seconds of speech) of each piece
-        self.voice_ticks, self.in_pause = {'speech': 0, 'silent': 0, 'pauses': 0}, False
+        self.voice_ticks, self.in_pause = {'speech': 0, 'silent': 0, 'pauses': 0, 'holes': 0}, False
+        self.piece_open = False                 # a piece has begun to arrive and is not complete
         # Steps while an answer is written or spoken: (own time, due time to end), 10 minutes.
         self.answering = deque(maxlen=7500)
         self.starts = {'thinker': 0, 'timeout': 0}
@@ -224,8 +225,10 @@ class StreamRuntime:
             'activity' if speech_backend == 'qwen3tts' else 'sound')
         # Started first: it loads in parallel with the thinker.
         self.synth_gen = 0
-        self.speech = SpeechClient(speech_backend, speech_python or sys.executable,
-                                   self._on_speech)
+        # A piece is played while the rest of it is made; off with the thinker's own answers.
+        base = os.environ.get('AIDEN_ANSWER_BACKEND', '').strip() == 'base'
+        self.speech = SpeechClient(speech_backend, speech_python or sys.executable, self._on_speech,
+                                   settings={'AIDEN_SPEECH_STREAM': '1' if base else '0'})
         self.stop_flag = threading.Event()
         self.gaps.stopped = self.stop_flag.is_set
         # Incremented in stdin immediately on Stop so an active route burst can
@@ -576,6 +579,7 @@ class StreamRuntime:
             self.talker_started.clear()
             self.agent_fb_q.clear()
             self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
+            self.piece_open = False
             self.reply_s_pending = 0.0
             if self.pace is not None:
                 self.pace.waiting.clear()
@@ -631,26 +635,37 @@ class StreamRuntime:
 
     def _nothing_pending(self, rid):
         """No more audio will come for `rid` (sp_lock held). The next answer may have begun."""
+        self.piece_open = False
         if self.pace is not None:
             self.pace.forget(rid)
         self.reply_s_pending = self.pace.pending_s() if self.pace is not None else 0.0
 
     def _receive_audio(self, pcm16, rid, msg):
-        now = time.monotonic()
-        if self.verbose and self.speech_backend == 'qwen3tts':
-            guess = next((w[1] for w in self.pace.waiting if w[0] == (rid, msg.get('n'))), None) if self.pace else None
-            print(f'[stream] piece rid={rid} n={msg.get("n")} dur={msg.get("dur")} '
-                  f'guess={"-" if guess is None else round(guess, 2)} ms={msg.get("ms")} '
-                  f'left={len(self.agent_fb_q) * TICK_S:.2f}s', file=sys.stderr, flush=True)
-        if msg.get('ms') and msg.get('dur'):
-            self.voice_speed.append((float(msg['ms']), float(msg['dur'])))
+        now, key = time.monotonic(), (rid, msg.get('n'))
+        part, end = int(msg.get('part') or 1), bool(msg.get('end')) or not msg.get('part')
+        seconds = float(msg.get('total') or len(pcm16) / RATE)       # at its end: of the whole piece
+        self.piece_open = not end
+        if part == 1:                                                # a piece becomes audible
+            guess = next((w[1] for w in self.pace.waiting if w[0] == key), None) if self.pace else None
+            self.piece = (key, guess, msg.get('ms'), len(self.agent_fb_q) * TICK_S)
+        if self.verbose and self.speech_backend == 'qwen3tts' and end:
+            _key, guess, first_ms, left = self.piece
+            print(f'[stream] piece rid={rid} n={msg.get("n")} dur={seconds:.3f} '
+                  f'guess={"-" if guess is None else round(guess, 2)} ms={msg.get("ms")} left={left:.2f}s'
+                  + (f' first={first_ms} parts={part} diff={msg.get("diff")}' if msg.get('part') else ''),
+                  file=sys.stderr, flush=True)
+        if msg.get('ms') and msg.get('dur') and end:
+            self.voice_speed.append((float(msg['ms']), seconds))
         t0 = self.talker_started.pop(rid, None)
         if t0 is not None:
             print(f'[stream] first_audio rid={rid} ms={(now - t0) * 1000:.0f} '
                   f'synth_ms={msg.get("ms")} dur={msg.get("dur")}', file=sys.stderr, flush=True)
         if self.pace is not None:
             # By piece: an estimate that was wrong does not stay in the count.
-            self.pace.arrived((rid, msg.get('n')), len(pcm16) / RATE, float(msg.get('ms') or 0) / 1000, now)
+            if end:
+                self.pace.arrived(key, seconds, float(msg.get('ms') or 0) / 1000, now)
+            else:
+                self.pace.partly(key, seconds, now)
             self.reply_s_pending = self.pace.pending_s()
         else:
             self.reply_s_pending = max(0.0, self.reply_s_pending - len(pcm16) / RATE)
@@ -813,7 +828,8 @@ class StreamRuntime:
             out['voice_rtf'] = round(sum(ms for ms, _ in voice) / 1000 / max(0.01, sum(s for _, s in voice)), 2)
         v = self.voice_ticks                 # since the start: what the listener gets
         out['voice'] = {'speech_s': round(v['speech'] * TICK_S, 1), 'silent_s': round(v['silent'] * TICK_S, 2),
-                        'pauses': v['pauses'], 'pacing': self.speech_pacing}
+                        'pauses': v['pauses'], 'holes_s': round(v['holes'] * TICK_S, 2),
+                        'pacing': self.speech_pacing, 'stream': self.speech.info.get('stream')}
         if self.trace is not None:
             out['trace'] = self.trace.summary()
         return out
@@ -914,6 +930,7 @@ class StreamRuntime:
             elif waiting and min(self.outstanding) not in self.talker_started:     # its audio has begun
                 self.voice_ticks['silent'] += 1
                 self.voice_ticks['pauses'] += not self.in_pause
+                self.voice_ticks['holes'] += self.piece_open         # inside a piece: a part came too late
                 self.in_pause = True
         arms = 0.0 if agent is None else float(np.sqrt(np.mean(agent ** 2)) + 1e-12)
         pair = np.stack([user, self.silence_frame if agent is None else agent])[:, None]

@@ -34,6 +34,7 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | Leaving the loaded models out of Python's memory clean-up (row 32) | `AIDEN_GC_FREEZE=0` |
 | Showing the words of an answer only once it can be heard (row 33) | `AIDEN_TEXT_WITH_VOICE=0` |
 | Asking for the next piece of speech in time for how long it takes (row 34) | `AIDEN_SPEECH_PACING=fixed` (this is the default with the thinker's own answers) |
+| Playing a piece of speech while the rest of it is made (row 35) | `AIDEN_SPEECH_STREAM=0` (this is the default with the thinker's own answers) |
 
 ## Root causes and corrections
 
@@ -73,6 +74,7 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | 32 | 13 of the 17 late steps during answers came from two moments in which Python cleaned up its memory for 178 and 194 ms | Sixth GPU run, the record of row 31. A full clean-up looks at every object in the process, also at the hundreds of thousands that belong to the loaded libraries and models | These are left out once everything is loaded (`gc.freeze`). Nothing that is created later is affected. The record also keeps the longest clean-up (`gc_max_ms`) | `L/stream_worker_2b.py`, `L/step_trace.py` |
 | 33 | "Can you explain", a pause, "how rain forms?": the page showed "Rain forms" before the user had finished. It was never spoken, and the complete answer followed | Sixth GPU run. In the fifth run the same early answer was hidden only because the user went on 0.01 s before its first word; this time the word came 0.19 s earlier than that. Speaking already waits for the user (row 25), the text did not | The words appear together with the voice, which is later than before (typically 1.8 s). If the voice fails they are shown all the same. `waited_s` in the event tells the tests when the first word was written | `L/native_stream.py` `_show_text` |
 | 34 | Pauses inside answers, 6 to 10 s in every 100 s of speech | 62 answers of the GPU runs (250 pieces). A piece takes 0.25 s plus 0.49 s per second of speech to make (within 0.1 s for 95 %), but it was asked for when 1 s was left: too late for every piece longer than 1.5 s. Its length was guessed from the number of words, 0.32 s too short on average, and wrong guesses stayed in the count. The limit of row 18 (2.5 s) kept back words that the base model had already written | The length is guessed from the letters, with digits counted as they are read and time for commas. A piece is asked for when the time left is just enough to make it, plus 0.35 s; the speed of the voice is learned while it speaks. Guesses are corrected piece by piece. Up to 4.5 s may be unheard (this is now a realistic number; the old 2.5 s were about 3.3 s). The log has one line for each piece (`[stream] piece`), and the worker counts the pauses itself (`voice` in `/health`). Base answers only | `L/speech_client.py` `VoicePace`, `speech_seconds`, `TextChunker`; `L/stream_worker_2b.py` |
+| 35 | Nothing of a piece was heard before all of it had been made: 0.9 s for a short first piece, up to 2.1 s for a long one. Most pauses of more than 1 s that were left after row 34 are this time, after words that came late | Seventh GPU run, every pause traced: for example "The capital city", 1.3 s of silence, "of France is Paris." | qwen-tts 0.1.1 has no streaming of its own (`non_streaming_mode=False` "only simulates" it, says its documentation). But its talker returns every 80 ms frame, and every layer of its audio decoder looks only backwards, so the first frames decoded alone are the beginning of the finished audio. The first 0.32 s are sent as soon as they will last twice as long as the next part needs, then longer and longer parts. Silence at the end is held back, so the parts together are the same audio as before. The finished piece is compared with what was sent; if they differ by more than 0.5 % of full volume at the start, or 2 % later, the audio decoder changes from bfloat16 to float32 (0.2 GB more), because bfloat16 alone rounds by up to 2 %; if they still differ, or if anything fails, pieces are sent whole again. A voice that is not clearly faster than speech is not streamed. When pieces are asked for (row 34) has not changed | `L/speech_worker.py` `PieceStream`, `_speak`; `L/tts_engine.py` `synthesize`, `decode`; `L/speech_client.py` `partly`; `L/stream_worker_2b.py` `_receive_audio` |
 
 ## The base answer backend (`AIDEN_ANSWER_BACKEND=base`)
 
@@ -94,10 +96,10 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | `L/step_trace.py` | New. Where the time of a step goes, and why it was late (row 31) |
 | `L/base_speed.py` | New. Measures the base model's speed on a GPU, old and new way of waiting (notebook, Section 11c, off by default) |
 | `L/test_base_speed.py` | New. Tests for rows 30 to 32, with a simulated GPU queue |
-| `L/speech_worker.py` | New. The voice process, with two voices: `qwen3tts` and `cosyvoice2` |
-| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (rows 18 and 34) |
+| `L/speech_worker.py` | New. The voice process, with two voices: `qwen3tts` and `cosyvoice2`; sends pieces in parts (row 35) |
+| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (rows 18, 34 and 35) |
 | `L/cv2_streamer.py` | New file, old code: `CV2Streamer` moved out of `stream_worker_2b.py` unchanged |
-| `L/tts_engine.py` | Copied from the old repository. Changes: the GPU logger is optional, and the length limit follows the text |
+| `L/tts_engine.py` | Copied from the old repository. Changes: the GPU logger is optional, the length limit follows the text, and frames are handed out while they are made (row 35) |
 | `L/tts_fast.py` | Copied from the old repository unchanged |
 | `L/speech_gate.py` | Copied from the old repository. Change: uses the `silero-vad` package when `faster-whisper` is absent |
 | `L/kv_cache.py` | New. Cheap restore points of the model's memory (rows 21 and 23) |
@@ -108,7 +110,7 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | `L/turn_check.py` | New. The same scenarios spoken to the running server with recordings, for a GPU run (notebook, Section 14c) |
 | `L/test_realtime_fixes.py` | New. Tests for the corrections, without GPU or models |
 | `L/test_native_transcript.py` | Five tests added for the server's side of row 23. One test changed for row 25 (two halves are now asked as one question), and one added that keeps the old result with the settings off |
-| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21, 23, 25, 30 to 32 and 34. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
+| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21, 23, 25, 30 to 32, 34 and 35. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
 | `L/native_stream.py` | Rows 9 to 11, 17, 23 to 26, 28, 29 and 33; `/health` reports the voice and the LoRA merge |
 | `L/voice_worker.py` | Row 12. Interim transcripts now say whether there was speech at all (row 26) |
 | `L/server.py` | Row 14 |
@@ -143,6 +145,7 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_ADJACENT_REPEATS` | `block` | `allow` = previous behaviour |
 | `AIDEN_MAX_AHEAD_S` | `4.5` with `AIDEN_SPEECH_PACING=measured`, else `2.5` | Seconds of unheard speech after which no more words are taken; `0` = no limit |
 | `AIDEN_SPEECH_PACING` | `measured` with `AIDEN_ANSWER_BACKEND=base`, else `fixed` | When the next piece of speech is asked for, see row 34; `fixed` = when 1 s is left, as before |
+| `AIDEN_SPEECH_STREAM` | `1` with `AIDEN_ANSWER_BACKEND=base`, else `0` | `qwen3tts` only: play a piece while the rest of it is made, see row 35; `0` = when it is complete, as before. `/health` shows whether it is on, and why not |
 | `AIDEN_STOP_LOOPS` | `1` | End a reply that starts to repeat itself |
 | `AIDEN_FEEDBACK_POLICY` | `activity` with `qwen3tts`, `sound` with `cosyvoice2` | What the thinker knows about its own voice |
 | `AIDEN_PREFIX_DATE` | `auto` | `keep`, or a fixed `YYYY-MM-DD` |
@@ -242,7 +245,33 @@ Row 34, **a simulation on a CPU, not a GPU measurement.** It runs the real code 
 
 Pieces become longer (4.7 instead of 3.6 words), first audio stays the same. Most of the silence that is left comes after the very first piece. Pieces of two words there would remove much of it, but one piece in five would then have only one or two words, so this was not adopted. Simply asking when 2 s are left, with the 4.5 s limit, is as good in the simulation; the measured way was chosen because it follows numbers, long words and the speed of the voice.
 
-**Not run on a GPU yet:** rows 32 to 34. Section 14d of the notebook switches them on one after the other, and 14c repeats the spoken scenarios.
+Seventh run, commit `da701bb`, rows 1 to 34.
+
+| Four questions, each setting once | Rows 32 and 34 off | Row 32 on | Rows 32 and 34 on |
+|---|---|---|---|
+| Steps during answers, finished after (median / 95 %) | 57.3 / 66.0 ms | 59.0 / 69.0 ms | 57.5 / 66.6 ms |
+| Steps above 80 ms | 0 of 1,360 | 7 of 1,379 | 0 of 1,126 |
+| Silence inside answers (longest) | 11.0 s (1.35 s) | 12.6 s (1.77 s) | 6.9 s (1.27 s) |
+| Silence per 100 s of speech, pauses | 11.5 s, 25 | 13.1 s, 24 | 8.0 s, 11 |
+| First audio: trains, moon, rain, web search | 3.2, 2.4, 2.2, 7.9 s | 2.9, 2.4, 2.4, 6.6 s | 3.0, 2.8, 2.2, 3.6 s |
+| Base model, tokens per second while writing | 3.5 | 3.2 | 3.7 |
+| GPU memory | 12.1 GB | 12.1 GB | 12.1 GB |
+
+* Row 34 works, but less than simulated (8.0 s instead of 3.3 s per 100 s). The base model wrote more slowly than in the simulation, so often the words were missing, not the request.
+* Row 32 cannot be judged by this run: no late step came from a memory clean-up in any of the three, also not with the row off. The seven late steps came from a slow start of the thinker on the CPU.
+* The web answer was faster in the last column because the search took 0.35 instead of 0.8 to 0.9 s and the first word came sooner after it. Nothing shows that row 34 is the reason.
+* 13 scenarios (Section 14c): 11 passed, 2 warnings, checked against the raw events. Silent after 0.32 to 0.61 s. Row 33 works. "The capital city / of France is Paris." had a pause of 1.31 s. Steps 58.1 / 66.0 ms, none of 1,035 above 80 ms.
+* The answer about the moon is still wrong, and late in the session "Tell me what you know about trains" was answered with how trains brake.
+
+Row 35, **on a CPU, not a GPU measurement.**
+
+* Is the audio the same? The real Qwen3-TTS 0.6B, through the real `speech_worker.py` and `tts_engine.py` (talker in bfloat16, audio decoder in float32): three pieces spoken streamed and whole with the same random numbers have the same length and differ by at most 1 of 32,768. At the joins the signal moves less than it does elsewhere. Recorded speech of Aiden, decoded from its first 5 to 50 frames: the same to 0.1 of 32,768. Decoded without its past it differs by 16 % of full volume, so the past must always be included, and it is.
+* In bfloat16, as on the GPU, rounding alone is up to 1.9 % of full volume (0.2 % typical). Whether a GPU rounds differently for different lengths has to be seen there; the check at the start decides.
+* Through the two real processes, with a voice that only waits as long as the RTX 5090 needs: first sound of a piece after 0.39 instead of 0.95 s; after Stop no further part.
+* Simulation as for row 34, but with a slower base model (300 to 380 ms per token), which gives 7.0 s of silence per 100 s of speech where the seventh run had 8.0 s. Streamed: 2.6 to 3.3 s, and first audio 0.3 to 0.5 s earlier. Words that come late still cause pauses, and with a base model as slow as 350 to 450 ms per token most of the silence stays (11.3 s, then 8.2 to 10.1 s). Asking for pieces later, because the sound now comes sooner, brought nothing and was not adopted.
+* Each part costs one more run of the audio decoder, about four per piece. What that does to the 80 ms steps can only be measured on the GPU.
+
+**Not run on a GPU yet:** row 35. Section 11 of the notebook speaks the same text both ways, Section 14d asks the four questions with and without it, twice each, and 14c repeats the spoken scenarios with it.
 
 ## Known limits
 

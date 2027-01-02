@@ -119,7 +119,7 @@ class TTSEngine:
         self.fast_mode = fast_mode
         self.is_cancelled = is_cancelled
         self.log = log
-        self.tts = None
+        self.tts, self.exact = None, False
         self.Cancelled = type('NeverRaised', (Exception,), {})
         self.report = {}
 
@@ -132,9 +132,44 @@ class TTSEngine:
             kw['instruct'] = self.instruct if n is None else [self.instruct] * n
         return kw
 
-    def synthesize(self, text):
-        return self.tts.generate_custom_voice(
-            text=text, **self._kwargs(max_new_tokens=frame_budget(text)))
+    def synthesize(self, text, on_frame=None):
+        """`on_frame(frames)` is called after every 80 ms frame with all frames so far.
+
+        qwen-tts 0.1.1 cannot stream by itself (`non_streaming_mode=False` only changes how
+        the text is read). Its talker does return each finished frame, though.
+        """
+        kwargs = self._kwargs(max_new_tokens=frame_budget(text))
+        if on_frame is None:
+            return self.tts.generate_custom_voice(text=text, **kwargs)
+        frames = []
+
+        def hook(_module, _args, out):
+            codes = out.hidden_states[1]         # None while it reads the text
+            if codes is not None:
+                frames.append(codes)
+                on_frame(frames)
+        handle = self.tts.model.talker.register_forward_hook(hook)
+        try:
+            return self.tts.generate_custom_voice(text=text, **kwargs)
+        finally:
+            handle.remove()
+
+    def decode(self, frames):
+        """The audio of the first frames of a piece.
+
+        Every layer of the audio decoder looks only backwards, so this is the beginning of the
+        audio that the complete piece will have, not an approximation of it.
+        """
+        import torch
+        wavs, _sr = self.tts.model.speech_tokenizer.decode([{'audio_codes': torch.cat(frames)}])
+        return wavs[0]
+
+    def make_exact(self):
+        """Audio decoder in float32 (about 0.2 GB more). In bfloat16 its output is rounded by up to
+        0.02 of full volume, and a GPU may round differently for another number of frames."""
+        import torch
+        self.tts.model.speech_tokenizer.model.decoder.to(torch.float32)
+        self.exact = True
 
     def synth_batch(self, texts):
         return self.tts.generate_custom_voice(text=list(texts), **self._kwargs(len(texts)))
