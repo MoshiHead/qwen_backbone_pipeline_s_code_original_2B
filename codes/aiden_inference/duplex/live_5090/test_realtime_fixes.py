@@ -1253,25 +1253,126 @@ class BaseAnswerTest(unittest.TestCase):
         self.assertEqual(self.rt.writer.stats['guard_fallbacks'], 1)
 
     def test_facts_are_spoken_soon_but_never_before_they_are_checked(self):
-        self.script['<tool_response>'] = 'The tower in Paris is 330 metres tall and it has 99999 steps today.'
-        self.ask('How tall is the Eiffel Tower')
-        self.rt.writer.tool_pending('web_search')
-        self.rt.writer.tool_result('web_search', {'query': 'eiffel tower'}, self.WEB)
-        w, out, first = self.rt.writer, '', None
-        while w.has_work():
-            w.step()
-            while (t := w.next_token()) is not None:
-                first = first or len(w.draft.tokens)
-                out += chr(t)
-        while (t := w.next_token()) is not None:
-            out += chr(t)
-        self.assertLess(first, 25, 'the first words must not wait for the whole sentence')
-        self.assertNotIn('99999', out)
-        self.assertEqual(out, 'The tower in Paris is 330 metres tall' + BA.UNSURE)
+        text = 'The tower in Paris is 330 metres tall and it has 99999 steps today.'
+        for hold, before in (('needed', 'The tower in Paris is 330 metres tall and it has'),
+                             ('words', 'The tower in Paris is 330 metres tall')):
+            with self.subTest(hold):
+                rows = self.spoken(text, AIDEN_WEB_HOLD=hold)
+                first = next(len(written) for written, out in rows if out)
+                self.assertLess(first, 25, 'the first words must not wait for the whole sentence')
+                self.assertNotIn('99999', rows[-1][1])
+                self.assertEqual(rows[-1][1], before + BA.UNSURE)
 
     def test_refusal_although_the_result_is_there_is_replaced(self):
         self.script['<tool_response>'] = self.script['<harness>'] = 'I cannot access live data.'
         self.assertEqual(self.search(), self.WEB['answer'])
+
+    # ---------------------------------------------------------------- web answers, rows 36 and 37
+    LONG = {'status': 'ok', 'answer': 'The Eiffel Tower is 330 metres tall.', 'results': [
+        {'title': f'Site {i}', 'url': 'https://x.fr', 'excerpt': f'Source {i}. ' + 'The iron tower was built for a fair. ' * 9
+         + f'It has {1660 + i} steps.'} for i in range(1, 4)]}
+
+    def spoken(self, text, result=None, **env):
+        """What may be spoken after each token of this answer: a list of (written, released)."""
+        self.script['<tool_response>'] = text
+        with mock.patch.dict(os.environ, env):
+            self.make()
+        w, out, rows = self.rt.writer, '', []
+        self.rt.writer.question('How tall')
+        w.tool_pending('web_search')
+        w.tool_result('web_search', {'query': 'x'}, result or self.WEB)
+        draft = w.draft
+        while w.has_work() and w.draft is draft:
+            w.step()
+            while w.draft is draft and (t := w.next_token()) is not None:
+                out += chr(t)
+            rows.append((''.join(map(chr, draft.tokens)), out))
+        return rows
+
+    def test_checked_words_are_spoken_without_waiting_for_three_more(self):
+        text = 'The Eiffel Tower is about 330 metres tall today.'
+        def written(rows, words):                # how much was written when these words were free
+            return next(len(w) for w, out in rows if out.startswith(words))
+        new, old = self.spoken(text), self.spoken(text, AIDEN_WEB_HOLD='words')
+        for words in ('The', 'The Eiffel Tower is', 'The Eiffel Tower is about 330'):
+            self.assertLess(written(new, words), written(old, words), words)
+        self.assertEqual(written(new, 'The Eiffel Tower is about 330'), len('The Eiffel Tower is about 330 m'))
+        self.assertEqual((new[-1][1], old[-1][1]), (text, text))
+
+    def test_a_number_or_a_refusal_is_never_spoken_half(self):
+        """Every beginning that is released must be free of the word that fails a check later."""
+        for hold in ('needed', 'words'):
+            for text, never in (
+                    ('The tower in Paris is 1 083 feet tall.', '083'),
+                    ('The tower in Paris is 9 848 feet tall.', '9'),
+                    ('The tower in Paris is 777 metres tall.', '777'),
+                    ('Well, the tower is nice but I cannot access live data today.', 'cannot'),
+                    ("Well, the tower is nice. Sorry, I can't check the current height.", "can't"),
+                    ("Well, the tower is nice. I am unable to get that from the internet.", 'unable'),
+                    ("Well, that one is easy, but I don't have access to it. I don't have get real-time data.", 'get')):
+                with self.subTest(text, hold=hold):
+                    rows = self.spoken(text, AIDEN_WEB_HOLD=hold)
+                    if hold == 'needed':
+                        self.assertNotIn(never, rows[-1][1])
+                    if hold == 'needed' and 'access to it' not in text and '083' not in text:
+                        self.assertTrue(rows[-1][1].endswith(BA.UNSURE), rows[-1][1])
+
+    def test_a_mistake_in_the_first_three_words_is_written_again_as_before(self):
+        for text in ('It is 777 metres tall.', 'I cannot access live data.', "I can't check current heights."):
+            for hold in ('needed', 'words'):
+                with self.subTest(text, hold=hold):
+                    self.assertEqual(self.spoken(text, AIDEN_WEB_HOLD=hold)[-1][1], '')
+                    self.assertEqual(self.rt.writer.stats['guard_retries'], 1)
+
+    def test_harmless_words_like_i_and_cannot_are_spoken_once_it_is_clear(self):
+        for text in ('The tower is tall and I think it cannot fall over.', "Visitors can't climb it and I don't mind."):
+            self.assertEqual(self.spoken(text)[-1][1], text)
+
+    def test_the_answer_and_one_short_source_are_read(self):
+        self.search(self.LONG)
+        short = self.rt.writer.messages[2]['text']
+        self.make()
+        with mock.patch.dict(os.environ, {'AIDEN_WEB_READ': 'full'}):
+            self.make()
+        self.search(self.LONG)
+        full = self.rt.writer.messages[2]['text']
+        for given in (short, full):
+            self.assertIn(self.LONG['answer'], given)
+            self.assertIn('Site 1: Source 1.', given)
+        self.assertIn('Source 3.', full)
+        self.assertNotIn('Source 2.', short)
+        self.assertLess(len(short), len(full) / 3)
+
+    def test_numbers_are_still_checked_against_everything_that_was_found(self):
+        self.script['<tool_response>'] = 'It has exactly 1663 steps.'       # only in the third source, not read
+        self.assertEqual(self.search(self.LONG), 'It has exactly 1663 steps.')
+        self.script['<tool_response>'] = self.script['<harness>'] = 'It has exactly 1999 steps.'
+        self.make()
+        self.assertNotIn('1999', self.search(self.LONG))
+
+    def test_all_sources_are_read_when_the_search_gave_no_answer(self):
+        for answer in ('', 'The sources do not provide the height.', 'No information was found.', 'The height is unknown.',
+                       "The page doesn't provide the height."):
+            self.assertEqual(BA.brief({**self.LONG, 'answer': answer})['results'], self.LONG['results'], answer)
+        self.assertEqual(len(BA.brief(self.LONG)['results']), 1)
+        error = {'status': 'error', 'reason': 'x'}
+        self.assertEqual(BA.brief(error), error)
+
+    def test_an_excerpt_is_not_cut_inside_a_number(self):
+        for length in range(1, 30):
+            kept = BA.cut('It is 330 metres or 1,083 feet', length)
+            self.assertTrue(set(kept.split()) <= set('It is 330 metres or 1,083 feet'.split()), kept)
+            self.assertLessEqual(len(kept), length if ' ' in kept else 30)
+
+    def test_the_time_to_the_first_word_is_recorded(self):
+        self.search(self.LONG)
+        row = self.rt.writer.times[-1]
+        self.assertGreater(row['read_tokens'], 50)
+        self.assertGreaterEqual(row['parts'], 1)
+        self.assertTrue(0 <= row['started_s'] <= row['read_s'] <= row['released_s'] <= row['taken_s'], row)
+        self.ask('trains')
+        self.reply(respond=True)
+        self.assertEqual(len(self.rt.writer.times), 1, 'only answers with found facts')
 
     def test_old_results_are_marked_as_not_current(self):
         self.search()

@@ -842,7 +842,10 @@ class StreamRuntime:
         return {**self.writer.stats, 'token_ms': [round(v, 1) for v in ms], 'forced': self.gaps.forced,
                 'tokens_per_s': round(len(every) / sum(every), 2) if every else None,
                 'wait_ms': round(sum(self.writer.wait_ms) / max(1, tokens), 1),
-                'sync': self.base_sync, 'wake': self.base_wake}
+                'sync': self.base_sync, 'wake': self.base_wake,
+                'web': {'read': 'short' if self.writer.brief_results else 'full',
+                        'hold': 'needed' if self.writer.hold_needed else 'words',
+                        'first_word': list(self.writer.times)[-5:]}}
 
     # ------------------------------------------------------------ tick step
     def _new_response_id(self) -> int:

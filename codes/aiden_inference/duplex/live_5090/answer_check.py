@@ -19,6 +19,13 @@ QUESTIONS = {
     'rainy days': ('What do you like about rainy days?', RAIN, None),
     'eiffel tower': ('Search the web for the height of the Eiffel Tower.', EIFFEL, EIFFEL_HEIGHTS),
 }
+# More web questions with a fixed answer, for the time from a search result to the first word.
+WEB_QUESTIONS = {
+    'everest': ('Search the web for the height of Mount Everest.', 'everest mountain',
+                (8848, 8849, 8848.86, 8849.9, 8.8, 29029, 29031, 29032, 29035)),
+    'burj khalifa': ('Search the web for the height of the Burj Khalifa.', 'burj khalifa', (828, 829.8, 830, 2717, 2722)),
+    'world cup': ('Search the web for who won the 2022 World Cup.', 'argentina', None),
+}
 RAIN_QUESTION = ('Explain how rain forms.', RAIN, None)
 HANGING = frozenset('a an the of to in on at for from with and or but so as is are was were that than which when if because'.split())
 

@@ -10,6 +10,7 @@ pauses between two layers whenever the next thinker step is due (see rt_sync.Gap
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -26,10 +27,20 @@ PREFILL_CHUNK = 96               # prompt tokens per GPU turn
 MAX_NEW = 130                    # tokens per answer, about 30 s of speech
 CONTEXT_TOKENS = 2400            # conversation kept besides the persona prompt
 TOOL_WAIT_S = 14.0               # then say that it did not work
-HOLD_WORDS = 3                   # of an answer with facts from a tool, see `_accept`
+HOLD_WORDS = 3                   # of an answer with facts from a tool, see `_held_from`
+EXCERPT_CHARS = 200              # of the one source that is read besides a web answer, see `brief`
 UNSURE = '... sorry, I am not sure about that number.'
 WORD = re.compile(r'\s*\S+')
 MARKUP = re.compile(r'[*#`_~|]+')
+# The end of a text that can still become what harness.REFUSAL finds: "I", "I can't", "sorry, I am
+# unable to", "I cannot access the". Any other next word ends the match, and the text is free.
+MAYBE_REFUSAL = re.compile(
+    r"(?<![\w'])(?:(?:but|sorry|unfortunately|currently|i|we|i'm|we're|i am|we are)\b[\s,]*)*"
+    r"(?:(?:can'?t|cannot|unable(?:\s+to)?|don'?t(?:\s+have)?)"
+    r"|(?:can'?t|cannot|unable\s+to|don'?t\s+have)\s+(?:access|browse|check|get|verify)\b[^.!?]*)?\s*$", re.I)
+# A search answer that says it does not know: then the sources are read as well.
+NO_ANSWER = re.compile(r"(?:\b(?:not|no|unable|cannot)|n't)\b[^.]*\b(?:provid|specif|availab|found|find|mention"
+                       r"|inform|contain|includ|determin|access|answer|known|data|results?\b)|\b(?:unclear|unknown)\b", re.I)
 SENTENCES = re.compile(r'.*[.!?]["\')\]]*(?=\s|$)', re.S)
 
 
@@ -48,7 +59,9 @@ class Draft:
         self.checked = 0             # characters that passed the guards
         self.done = False
         self.t0 = time.monotonic()
-        self.first_token_s = None
+        self.parts = self.read = 0   # of the prompt, without what was known already
+        self.started_s = self.first_token_s = self.released_s = self.taken_s = None
+        self.tokens_before = 0       # written before the first one was released
 
 
 class BaseAnswer:
@@ -64,6 +77,11 @@ class BaseAnswer:
             layer.register_forward_pre_hook(lambda *_: self._between())
         # 0: write "[interrupted by user]" into the history, as before. Aiden then says it aloud.
         self.note_interruptions = os.environ.get('AIDEN_INTERRUPTION_NOTE', '1') != '0'
+        # full: the model reads every excerpt of a web result, as before.
+        self.brief_results = os.environ.get('AIDEN_WEB_READ', 'short') != 'full'
+        # words: the last three words of an answer with found facts always wait, as before.
+        self.hold_needed = os.environ.get('AIDEN_WEB_HOLD', 'needed') != 'words'
+        self.times = deque(maxlen=20)        # of answers with found facts, see `_note_times`
         self.ms = deque(maxlen=600)          # time of each token
         self.wait_ms = deque(maxlen=600)     # part of it: waiting for the GPU
         self.every = deque(maxlen=600)       # seconds from one token to the next, pauses included
@@ -114,9 +132,10 @@ class BaseAnswer:
             if not (self.messages and self.messages[-1].get('call')):
                 self.messages.append(self._message(
                     'assistant', f'<tool_call>\n<function={name}>\n{call}</function>\n</tool_call>', call=True))
-            envelope = harness.tool_envelope(name, args, flat_result(result))
+            found = harness.tool_envelope(name, args, flat_result(result))      # numbers are checked against all of it
+            envelope = harness.tool_envelope(name, args, flat_result(brief(result))) if self.brief_results else found
             self.messages.append(self._message(
-                'user', f'<tool_response>\n{envelope}\n</tool_response>', envelope=envelope,
+                'user', f'<tool_response>\n{envelope}\n</tool_response>', envelope=envelope, found=found,
                 answer=str((result or {}).get('answer') or '') if isinstance(result, dict) else ''))
             self.waiting_tool = None
             self._new_draft()
@@ -148,7 +167,7 @@ class BaseAnswer:
     def _new_draft(self, correction=None, attempt=0):
         turn = self._turn()
         results = [m for m in turn if m.get('envelope')]
-        fresh = [m['envelope'] for m in self.messages
+        fresh = [m.get('found') or m['envelope'] for m in self.messages
                  if m.get('envelope') and '| STALE]' not in m['envelope'].split('\n')[0]]
         ids = self.prefix + [i for m in self.messages for i in m['ids']]
         if correction:
@@ -217,7 +236,23 @@ class BaseAnswer:
 
     def next_token(self):
         with self.lock:
-            return self.draft.out.popleft() if self.draft is not None and self.draft.out else None
+            d = self.draft
+            if d is None or not d.out:
+                return None
+            if d.taken_s is None:
+                d.taken_s = time.monotonic() - d.t0
+                self._note_times(d)
+            return d.out.popleft()
+
+    def _note_times(self, d):
+        """Where the time from a tool result to the first word went, in seconds since the result."""
+        if d.grounds is None or d.first_token_s is None:
+            return
+        row = {'read_tokens': d.read, 'parts': d.parts, 'started_s': d.started_s, 'read_s': d.first_token_s,
+               'released_s': d.released_s, 'taken_s': d.taken_s, 'tokens_before': d.tokens_before, 'attempt': d.attempt}
+        row = {k: round(v, 2) if isinstance(v, float) else v for k, v in row.items()}
+        self.times.append(row)
+        print('[base] result to first word', json.dumps(row), file=sys.stderr, flush=True)
 
     # ------------------------------------------------------------ GPU work
     def has_work(self):
@@ -291,12 +326,15 @@ class BaseAnswer:
         t0, waited = work(), self.gaps.waited_s if self.gaps else 0.0
         if d.next_id is None:
             part = d.prompt[len(d.fed):len(d.fed) + PREFILL_CHUNK]
+            if d.started_s is None:
+                d.started_s = time.monotonic() - d.t0
             nxt, cache = self._forward(part, d.cache)
             with self.lock:
                 if self.version != version:
                     return True
                 d.cache = cache
                 d.fed += part
+                d.parts, d.read = d.parts + 1, d.read + len(part)
                 if len(d.fed) == len(d.prompt):
                     if d.attempt == 0:
                         self._keep(d.fed, cache)
@@ -339,8 +377,7 @@ class BaseAnswer:
                     self._guard_failed(d, fix, text[:whole])
                     return
                 d.checked = whole
-            # The last words wait: a refusal ("I can't access ...") shows only after a few.
-            upto = whole if end else max([m.start() for m in WORD.finditer(text[:whole])][-HOLD_WORDS:][:1] or [0])
+            upto = whole if end else self._held_from(text, whole)
             n = len(d.tokens)
             while n > d.released and len(self.tok.decode(d.tokens[:n])) > upto:
                 n -= 1
@@ -348,9 +385,32 @@ class BaseAnswer:
         if end:
             d.done = True
 
+    def _held_from(self, text, whole):
+        """From which character on the words have to wait, although they passed the checks.
+
+        A refusal ("I can't access ...") or a number in groups ("1 083") shows only after a few
+        words. Holding the last three words back at all times covers that, but it also delays every
+        other word, and a year takes five tokens. Needed is less: the first three words, because an
+        answer that fails there is written again and nothing of it may have been spoken, and later
+        only an ending that can still turn into one of the two.
+        """
+        words = [m.start() for m in WORD.finditer(text[:whole])]
+        if not self.hold_needed:
+            return max(words[-HOLD_WORDS:][:1] or [0])
+        if len(words) < HOLD_WORDS:
+            return 0
+        refusal = MAYBE_REFUSAL.search(text[:whole])
+        held = refusal.start() if refusal else whole
+        rest = text[whole:].strip()
+        if text[:whole].rstrip()[-1:].isdigit() and (not rest or rest[0].isdigit()):
+            held = min(held, words[-1])
+        return held
+
     def _release(self, d, upto):
         d.out.extend(d.tokens[d.released:upto])
         d.released = max(d.released, upto)
+        if d.released_s is None and d.released:
+            d.released_s, d.tokens_before = time.monotonic() - d.t0, len(d.tokens)
 
     def _guard_failed(self, d, fix, text):
         print(f'[base] guard: {text[:120]!r}', file=sys.stderr, flush=True)
@@ -397,6 +457,28 @@ class BaseAnswer:
             return
         self.waiting_tool = (str(name), time.monotonic())
         self.emit({'op': 'stream_tool', 'name': str(name), 'args': args})
+
+
+def brief(result):
+    """What the model reads of a web result: the search service's answer and its best source.
+
+    The answer is made from the sources, and the model repeats it. Three long excerpts only took
+    time: 470 to 650 tokens in 5 to 7 turns on the GPU before the first word. Without an answer,
+    or when the answer only says that it does not know, all excerpts stay.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get('results'), list):
+        return result
+    answer = str(result.get('answer') or '')
+    if not answer or NO_ANSWER.search(answer):
+        return result
+    rows = [row for row in result['results'] if isinstance(row, dict)][:1]
+    return {**result, 'results': [{**row, 'excerpt': cut(row.get('excerpt'), EXCERPT_CHARS)} for row in rows]}
+
+
+def cut(text, length):
+    """Whole words only: half a number would be a wrong number."""
+    text = str(text or '')
+    return text if len(text) <= length else text[:length + 1].rsplit(' ', 1)[0]
 
 
 def flat_result(result):
