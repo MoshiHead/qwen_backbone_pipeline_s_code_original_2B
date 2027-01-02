@@ -158,6 +158,15 @@ class BaseAnswer:
             if heard or open_question:
                 self.messages.append(self._message('assistant', harness.interrupted(heard)))
 
+    def withdraw(self):
+        """The user goes on with the last question: forget it, the complete one follows."""
+        with self.lock:
+            self.version += 1
+            self.draft, self.waiting_tool = None, None
+            asked = [i for i, m in enumerate(self.messages) if m.get('asked')]
+            if asked:
+                del self.messages[asked[-1]:]
+
     def finished(self):
         """The whole answer has been handed to the voice."""
         with self.lock:

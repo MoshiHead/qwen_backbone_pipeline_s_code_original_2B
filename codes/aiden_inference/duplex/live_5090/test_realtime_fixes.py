@@ -767,6 +767,29 @@ class BaseAnswerTest(unittest.TestCase):
         self.assertEqual(self.reply(respond=True), self.script['moon'])
         self.assertIn('[interrupted by user]', self.rt.writer.messages[1]['text'])
 
+    def test_an_unfinished_question_is_withdrawn_from_both_memories(self):
+        self.script['how rain forms'] = 'Rain forms when water vapor cools.'
+        self.script['Can you explain'] = 'Explain what?'
+        self.ask('trains')
+        self.reply(respond=True)
+        kept = list(self.rt.writer.messages)
+        for read in (True, False):               # has the thinker read the first part already?
+            self.rt.before_question, self.rt.past = 'before', 'after'
+            self.rt.asr_queue.tokens = [] if read else [self.rt.user_start_id, 1, 2]
+            self.ask('Can you explain')
+            for _ in range(4):                   # already writing, and even speaking
+                self.rt.writer.step()
+                self.tick(respond=read)
+            with mock.patch('stream_worker_2b.fork', lambda past: past):
+                self.rt.stop_reply(1, withdraw=True)
+            self.assertEqual(self.rt.past, 'before')
+            self.assertEqual(self.rt.writer.messages, kept)
+            self.assertFalse(self.rt.go or self.rt.armed or self.rt.talker_running or self.rt.writer.has_work())
+        self.rt.dropping = False                 # the complete message does this
+        self.ask('Can you explain how rain forms')
+        self.assertEqual(self.reply(respond=True), 'Rain forms when water vapor cools.')
+        self.assertNotIn('interrupted', self.rt.tok.decode(self.rt.writer.points[-1][0]))
+
     def test_a_token_computed_while_stop_arrives_is_dropped(self):
         self.ask('trains')
         for _ in range(3):

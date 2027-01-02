@@ -881,8 +881,12 @@ class StreamRuntime:
         if self.dropping and self.user_end_id in ids:
             self.dropping = False
 
-    def stop_reply(self, stop_id=None):
-        """Stop button, or a typed message while Aiden speaks."""
+    def stop_reply(self, stop_id=None, withdraw=False):
+        """Stop, or a new message that replaces the current answer.
+
+        `withdraw`: the user had not finished the question. It comes again, complete, so it
+        disappears from both memories as if it had never been asked.
+        """
         with self.gpu_lock:
             cancelled_rid = (self.talker_response_id or self.public_response_id
                              or getattr(self, 'last_response_id', None))
@@ -891,8 +895,14 @@ class StreamRuntime:
             # Otherwise it finishes the old sentence as a new reply.
             self.dropping = bool(self.dropping or self.talker_running or self.reply_tokens
                                  or self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)))
-            self._cancel_writer()
+            if withdraw and self.writer is not None:
+                self.writer.withdraw()
+                self.go = False
+            else:
+                self._cancel_writer()
             self.next_question = None
+            # Has the thinker read the beginning of the withdrawn question already?
+            reread = withdraw and self.user_start_id not in self.asr_queue.tokens
             self._cancel_synth()
             self.asr_queue.clear()
             self.armed, self.reply_pause = False, 0  # Stop withdraws the question as well
@@ -904,7 +914,7 @@ class StreamRuntime:
             self.last_head_text = ''
             self.talker_response_id = None
             self.public_response_id = None
-            if self.dropping:
+            if self.dropping or reread:
                 self._forget_reply()
             # Emit under the lock so a ticker cannot open a new response
             # before the controller receives the Stop acknowledgement.
@@ -1704,7 +1714,7 @@ def main():
             # Visible to an in-flight route before we wait for its current
             # forward pass to release gpu_lock.
             rt.stop_seq = int(getattr(rt, 'stop_seq', 0)) + 1
-            rt.stop_reply(msg.get('stop_id'))
+            rt.stop_reply(msg.get('stop_id'), withdraw=bool(msg.get('withdraw')))
         elif op == 'reset':
             # Reset races with an in-flight tick otherwise: the ticker could
             # publish its old KV cache / mimi state after the reset and the new

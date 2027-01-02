@@ -25,6 +25,7 @@ from aiohttp import WSMsgType, web
 
 import live_session as LS
 import harness
+import turn_control as TC
 from transcript_stream import TranscriptTracker, hypothesis_words
 
 RATE = 16000
@@ -359,6 +360,17 @@ class StreamLane:
 class NativeConnection:
     """Browser WebSocket connection for the native streaming worker."""
 
+    # Turn rules, see "turns" below. The values are read from the environment in __init__.
+    spoken_stop = True               # AIDEN_SPOKEN_STOP
+    replace_answers = True           # AIDEN_INTERRUPT=replace | queue
+    barge_in_words = 3               # AIDEN_BARGE_IN_WORDS
+    join_s = 8.0                     # AIDEN_JOIN_SPEECH_S
+    hold_audio = True                # AIDEN_HOLD_WHILE_TALKING
+    question = None                  # the last request, until its answer has been played
+    last_pcm_at = 0.0
+    spoken_text = ''                 # of the answer that is being played
+    releasing = False
+
     def __init__(self, demo, ws):
         self.demo, self.ws = demo, ws
         self.epoch = 1
@@ -377,6 +389,7 @@ class NativeConnection:
         self.feed_partial_asr = os.environ.get('AIDEN_ASR_FEED_PARTIAL', '0') == '1'
         self.speech_gen = 0
         self._init_transcript_state()
+        self._init_turns()
         self.input_jobs = set()
         self.streaming = False
         self.responses: dict[int, dict] = {}
@@ -481,7 +494,7 @@ class NativeConnection:
         self.responses.clear()
         self.active_response_id = None
 
-    def _request_worker_stop(self):
+    def _request_worker_stop(self, withdraw=False):
         """Send a Stop with an ID the worker echoes after applying it."""
         self._ensure_responses()
         stream = getattr(getattr(self, 'demo', None), 'stream', None)
@@ -505,7 +518,7 @@ class NativeConnection:
             shared.add(sid)
         except Exception:
             pass
-        stream.send({'op': 'stop', 'stop_id': sid})
+        stream.send({'op': 'stop', 'stop_id': sid, **({'withdraw': True} if withdraw else {})})
 
     def _ack_worker_stop(self, stop_id):
         self._ensure_responses()
@@ -563,6 +576,7 @@ class NativeConnection:
             # An older response must not flip the UI after a newer one started.
             return
         self.active_response_id = None
+        self.question = None                     # answered and played
         was_speaking = bool(getattr(self, 'streaming', False))
         self.streaming = False
         self.partial_text = ''
@@ -631,6 +645,11 @@ class NativeConnection:
             'words': [],
             'asr_ms': None,
             'error': None,
+            'started': time.monotonic(),
+            'ended': None,
+            'has_words': False,      # the speech recognition has found at least one word
+            'cut': False,            # this utterance has already silenced Aiden
+            'prefix': '',            # the unanswered request that this utterance continues
         }
         self.utterances[rev] = st
         self.final_order.append(rev)
@@ -675,22 +694,187 @@ class NativeConnection:
 
     async def _deliver_final(self, st: dict):
         rev = st['rev']
-        text = st['final_text']
+        text = shown = st['final_text']
         words = st['words']
         partial_fed = bool(st['worker_started'])
-        if text or partial_fed:
-            self.demo.stream.send({
-                'op': 'words_final', 'text': text, 'words': words,
-                'start': not partial_fed, 'end': True, 'rev': rev,
-            })
-        if not text:
+        if not text and not partial_fed:
+            text = self._lost_request(st)        # it was only a noise: answer the request after all
+            if text:
+                await self._ask(text, text.split(), rev=rev)
+                self._new_turn(text)
+        if not shown:
+            if partial_fed:
+                self.demo.stream.send({'op': 'words_final', 'text': '', 'words': words,
+                                       'start': False, 'end': True, 'rev': rev})
             if st['partial_text']:
                 await self.send('user_partial', epoch=self.epoch, rev=rev, text='')
             return
         if os.environ.get('STREAM_DEBUG') == '1':
             print(f'[native] final rev={rev} partial_fed={partial_fed} '
                   f'revision={st.get("final_revision")} text={text!r}', flush=True)
-        await self._user_text(text, source='voice', asr_ms=st['asr_ms'], rev=rev)
+        text, cleared = await self._take_turn(st, text, partial_fed)
+        if not text:                             # a command, or a sentence that only begins
+            await self.send('user', text=shown, asr_ms=st['asr_ms'], rev=rev)
+            return
+        if text != shown:
+            words = text.split()
+        await self._ask(text, words, rev=rev, start=cleared or not partial_fed)
+        await self._user_text(text, source='voice', asr_ms=st['asr_ms'], rev=rev,
+                              **({'shown': shown} if shown != text else {}))
+
+    # ---------------- turns -----------------------------------------------
+    # A pause of 0.56 s ends an utterance, and people pause longer than that inside one
+    # request. Waiting longer would slow down every answer. So an utterance is answered at
+    # once, and taken back if the user goes on speaking before Aiden is heard.
+    def _init_turns(self):
+        env = os.environ.get
+        self.spoken_stop = env('AIDEN_SPOKEN_STOP', '1') != '0'
+        self.replace_answers = env('AIDEN_INTERRUPT', 'replace') != 'queue'
+        self.barge_in_words = int(env('AIDEN_BARGE_IN_WORDS', '3'))
+        self.join_s = float(env('AIDEN_JOIN_SPEECH_S', '8'))
+        self.hold_audio = env('AIDEN_HOLD_WHILE_TALKING', '1') != '0'
+        self.question = None
+        self.held = deque()          # events of an answer that waits until the user is quiet
+
+    def _held(self):
+        if not hasattr(self, 'held'):
+            self.held = deque()
+        return self.held
+
+    def _answer_open(self):
+        """Something of an answer may still be written, spoken or played."""
+        return bool(self.question is not None or getattr(self, 'streaming', False) or self._held()
+                    or getattr(self, 'active_response_id', None) is not None)
+
+    def _continues(self, started):
+        """Does an utterance that began at `started` go on with the last request?
+
+        Yes if Aiden's answer was not audible yet. Nobody reacts within 0.4 s, so speech
+        that begins just after Aiden's first sound was on its way already.
+        """
+        q = self.question
+        if q is None or q['source'] != 'voice' or not self.join_s or started - q['at'] > self.join_s:
+            return False
+        return q['heard'] is None or started - q['heard'] < 0.4
+
+    async def _take_turn(self, st, text, partial_fed):
+        """A complete utterance: (what to answer, has the worker been cleared for it?)"""
+        stopped = False
+        if self.spoken_stop:
+            stopped, text = TC.split_stop(text)
+        if stopped:
+            if self._answer_open() or not st['cut']:
+                await self._stop_answer('spoken stop')
+            return text, True
+        cleared = st['cut']
+        if self.replace_answers:
+            if (getattr(self, 'streaming', False) and not partial_fed and
+                    (TC.is_backchannel(text) or TC.is_echo(text, self.spoken_text))):
+                return '', cleared               # "yeah", or Aiden's own voice: it goes on
+            if self._answer_open():
+                await self._replace_answer(st)
+                cleared = True
+        text = TC.join(st['prefix'], text)
+        if self.join_s and not partial_fed and TC.is_filler(text):
+            self.question = {'text': text, 'source': 'voice', 'at': time.monotonic(),
+                             'heard': None, 'asked': False, 'lost': False}
+            return '', cleared
+        return text, cleared
+
+    async def _ask(self, text, words, *, rev, start=True):
+        self.demo.stream.send({'op': 'words_final', 'text': text, 'words': words,
+                               'start': start, 'end': True, 'rev': rev})
+        self.question = {'text': text, 'source': 'voice', 'at': time.monotonic(),
+                         'heard': None, 'asked': True, 'lost': False}
+
+    async def _replace_answer(self, st):
+        """A new utterance: drop the answer under way, or take back the request it continues."""
+        q = self.question
+        goes_on = self._continues(st['started'])
+        if goes_on:
+            st['prefix'] = q['text']
+        if q is not None and not q['asked'] and not getattr(self, 'streaming', False):
+            self.question = None                 # the worker does not know it yet
+            return
+        await self._stop_answer('you went on speaking' if goes_on else 'interrupted', withdraw=goes_on)
+
+    async def _barge_in(self, st, text):
+        """First words of an utterance while Aiden is audible: silence it now, not at the end."""
+        st['has_words'] = True
+        if st['cut'] or not getattr(self, 'streaming', False):
+            return
+        if self.spoken_stop and TC.is_stop(text):
+            st['cut'] = True
+            await self._stop_answer('spoken stop')
+        elif (self.replace_answers and self.barge_in_words > 0
+                and TC.wants_floor(text, self.spoken_text, self.barge_in_words)):
+            st['cut'] = True
+            await self._replace_answer(st)
+
+    def _lost_request(self, st):
+        """The utterance had no words after all. What was cancelled because of it?"""
+        q = self.question
+        if st['prefix']:
+            return st['prefix']
+        if q is not None and q['lost'] and q['heard'] is None:
+            self._request_worker_stop(withdraw=True)
+            return q['text']
+        return ''
+
+    def _user_talking(self):
+        """Is the user in the middle of an utterance, or is its transcript still on the way?
+
+        Sound without words counts for 0.9 s only. Otherwise a noisy room would mute Aiden.
+        """
+        now = time.monotonic()
+        if getattr(self, 'in_utt', False) and now - self.last_pcm_at < 0.5:
+            st = self.utterances.get(self.asr_rev)
+            if st is not None and (st['has_words'] or self.voiced >= 0.1 * RATE and now - st['started'] < 0.9):
+                return True
+        return any(u['ended'] is not None and not u['resolved'] and now - u['ended'] < 5.0
+                   for u in getattr(self, 'utterances', {}).values())
+
+    async def _release_held(self):
+        """Start the waiting answer once the user is quiet. A new utterance clears it instead."""
+        while self._held() and not self.closed:
+            if self._user_talking():
+                await asyncio.sleep(0.04)
+                continue
+            self.releasing = True
+            try:
+                while self.held:
+                    await self._lane_event(self.held.popleft())
+            finally:
+                self.releasing = False
+
+    async def _stop_answer(self, reason, *, mic=False, withdraw=False):
+        """Cancel text, speech and everything that is queued. `mic`: also forget what the user
+        is saying now (Stop button). `withdraw`: the request will be asked again, completed."""
+        old_epoch = self.epoch
+        shown = mic or not withdraw or getattr(self, 'streaming', False) \
+            or getattr(self, 'active_response_id', None) is not None
+        self._held().clear()
+        self.question = None
+        if mic:
+            self.asr_rev += 1
+            self.in_utt = False
+            self.pcm.clear()
+            self._clear_transcripts()
+            self.partial_task = None
+        self._retire_response(getattr(self, 'active_response_id', None))
+        self._clear_responses()
+        self.epoch += 1
+        self.turn_seq = getattr(self, 'turn_seq', 0) + 1
+        self.streaming = False
+        self.partial_text = ''
+        self._request_worker_stop(withdraw=withdraw)
+        if mic:
+            await self.send('user_partial', epoch=self.epoch, rev=self.asr_rev, text='')
+        if shown:
+            # Cancel the audio epoch that was actually being played. Using the
+            # new epoch here would make the browser blacklist the next reply.
+            await self.send('cancel', epoch=old_epoch, reason=reason)
+            await self.send('state', state='listening')
 
     async def _flush_ready_finals(self):
         async with self.final_lock:
@@ -709,6 +893,7 @@ class NativeConnection:
             return
         if len(pcm) > 8192:
             pcm = pcm[-8192:]
+        self.last_pcm_at = time.monotonic()
         # every mic chunk goes to the streaming worker
         self.demo.stream.feed_user(pcm)
         # light energy endpointer for the ASR lane (the worker owns the floor)
@@ -753,6 +938,8 @@ class NativeConnection:
             self.quiet = 0
             self.voiced = 0
             self.partial_task = None
+            if rev in self.utterances:
+                self.utterances[rev]['ended'] = time.monotonic()
             if len(pcm_bytes) >= int(0.11 * RATE) * 2 and voiced_n >= int(0.25 * RATE):
                 self.spawn(self._transcribe(pcm_bytes, rev))
             else:
@@ -777,6 +964,8 @@ class NativeConnection:
         words = hypothesis_words(res, text)
         if not words and not text:
             return
+        if res.get('speech', True):              # the recogniser invents words for a cough
+            await self._barge_in(st, text or ' '.join(str(w) for w in words))
         upd = st['tracker'].partial(words, text=text)
         if upd['visible_text'] and upd['visible_text'] != st['partial_text']:
             st['partial_text'] = upd['visible_text']
@@ -810,11 +999,14 @@ class NativeConnection:
         await self._flush_ready_finals()
 
     async def _user_text(self, text: str, *, source='voice', asr_ms=None,
-                         rev=None):
-        await self.send('user', text=text, asr_ms=asr_ms, rev=rev)
+                         rev=None, shown=None):
+        await self.send('user', text=shown or text, asr_ms=asr_ms, rev=rev)
         self.flat_history.append({'role': 'user', 'content': text})
         if len(self.flat_history) > 80:
             del self.flat_history[:-80]
+        self._new_turn(text)
+
+    def _new_turn(self, text):
         # New utterance starts a new tool-execution epoch. Any in-flight tool
         # call or search from the previous utterance must not inject a result
         # into the new turn.
@@ -960,6 +1152,26 @@ class NativeConnection:
             # reopen the UI or be mistaken for the next response.
             self.stale_events_ignored += 1
             return
+        if op == 'stream_cancel':
+            self._held().clear()
+            if self.question is not None:
+                if self.question['heard'] is None:
+                    self.question['lost'] = True         # see _lost_request
+                else:
+                    self.question = None
+        elif op in response_ops and op != 'stream_tool' and self.hold_audio and (
+                self.releasing or self._held() or
+                not getattr(self, 'streaming', False) and self._user_talking()):
+            # Aiden does not begin to speak while the user does.
+            self._held().append(msg)
+            if len(self.held) == 1 and not self.releasing:
+                self.spawn(self._release_held())
+            return
+        await self._lane_event(msg)
+
+    async def _lane_event(self, msg: dict):
+        op = msg.get('op')
+        rid = int(msg['response_id']) if msg.get('response_id') is not None else None
         if op in ('stream_tool', 'stream_reply', 'stream_cancel', 'stream_done', 'stream_error') \
                 and os.environ.get('STREAM_DEBUG') == '1':
             print(f'[native] lane {op} rid={rid} {({k: v for k, v in msg.items() if k in ("name","args","text","reason")})}', flush=True)
@@ -970,6 +1182,8 @@ class NativeConnection:
                     self.stale_events_ignored += 1
                     return
                 st['audio_s'] += float(msg.get('dur') or 0.0)
+            if self.question is not None and self.question['heard'] is None:
+                self.question['heard'] = time.monotonic()
             if not self.streaming:
                 self.streaming = True
                 await self.send('state', state='speaking')
@@ -981,7 +1195,7 @@ class NativeConnection:
                 self.stale_events_ignored += 1
                 return
             if txt:
-                self.partial_text = txt
+                self.partial_text = self.spoken_text = txt
                 await self.send('partial', epoch=self.epoch, response_id=rid, text=txt)
         elif op == 'stream_reply':
             txt = str(msg.get('text') or '').strip()
@@ -1141,38 +1355,29 @@ class NativeConnection:
                     pass
             return
         if kind == 'stop':
-            old_epoch = self.epoch
-            self.asr_rev += 1
-            self.in_utt = False
-            self.pcm.clear()
-            self._clear_transcripts()
-            self.partial_task = None
-            self._retire_response(getattr(self, 'active_response_id', None))
-            self._clear_responses()
-            self.epoch += 1
-            self.turn_seq += 1
-            self.streaming = False
-            self.partial_text = ''
-            self._request_worker_stop()
-            await self.send('user_partial', epoch=self.epoch, rev=self.asr_rev, text='')
-            # Cancel the audio epoch that was actually being played. Using the
-            # new epoch here would make the browser blacklist the next reply.
-            await self.send('cancel', epoch=old_epoch, reason=data.get('reason') or 'Stop button')
-            await self.send('state', state='listening')
+            await self._stop_answer(data.get('reason') or 'Stop button', mic=True)
         elif kind == 'text':
             text = str(data.get('text') or '')[:1500].strip()
             if not text:
                 return
-            if self.streaming or getattr(self, 'active_response_id', None) is not None:
+            stopped = False
+            if self.spoken_stop:
+                stopped, text = TC.split_stop(text)
+            if stopped or self.streaming or getattr(self, 'active_response_id', None) is not None \
+                    or self.replace_answers and self._answer_open():
                 # A typed message is an interruption, but the thinker only reacts to voice
                 # activity and would talk on. Stop the current reply first.
                 await self.message({'type': 'stop', 'reason': 'typed message'})
+            if not text:
+                return
             self.asr_rev += 1
             self.in_utt = False
             self.pcm.clear()
             self._clear_transcripts()
             self.partial_task = None
             self.demo.stream.send({'op': 'text', 'text': text, 'rev': self.asr_rev})
+            self.question = {'text': text, 'source': 'typed', 'at': time.monotonic(),
+                             'heard': None, 'asked': True, 'lost': False}
             self.flat_history.append({'role': 'user', 'content': text})
             if len(self.flat_history) > 80:
                 del self.flat_history[:-80]

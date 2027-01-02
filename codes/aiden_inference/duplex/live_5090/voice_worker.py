@@ -228,6 +228,8 @@ def main():
                            'backend': 'moonshine'}
                     if op == 'asr':
                         out['words'] = []
+                    elif gate is not None:       # only real speech may interrupt Aiden
+                        out['speech'] = gate.check(mono)['speech']
                     print(json.dumps(out), flush=True)
                     continue
                 segs, _ = asr.transcribe(mono, beam_size=1, language='en',

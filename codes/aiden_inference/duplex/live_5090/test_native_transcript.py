@@ -92,11 +92,24 @@ class NativeTranscriptTests(unittest.IsolatedAsyncioTestCase):
 
         c._resolve_utterance(5, text='first', words=['first'])
         await c._flush_ready_finals()
-        self.assertEqual([m['rev'] for m in c.stream_sent], [5, 6])
-        self.assertEqual([m['text'] for m in c.stream_sent], ['first', 'second'])
-        self.assertEqual([t[0] for t in c.user_texts], ['first', 'second'])
+        # The second part was spoken before any answer, so the question is asked again, complete.
+        self.assertEqual([m['op'] for m in c.stream_sent], ['words_final', 'stop', 'words_final'])
+        finals = [m for m in c.stream_sent if m['op'] == 'words_final']
+        self.assertEqual([m['rev'] for m in finals], [5, 6])
+        self.assertEqual([m['text'] for m in finals], ['first', 'first second'])
+        self.assertEqual([t[1].get('shown', t[0]) for t in c.user_texts], ['first', 'second'])
         self.assertEqual([t[1]['rev'] for t in c.user_texts], [5, 6])
         self.assertEqual(c.utterances, {})
+
+    async def test_switches_off_keep_two_finals_apart(self):
+        c = self.make_conn(rev=5)
+        c.join_s, c.replace_answers = 0, False
+        c._begin_utterance(6)
+        c._resolve_utterance(5, text='first', words=['first'])
+        c._resolve_utterance(6, text='second', words=['second'])
+        await c._flush_ready_finals()
+        self.assertEqual([(m['op'], m['text']) for m in c.stream_sent],
+                         [('words_final', 'first'), ('words_final', 'second')])
 
     async def test_empty_final_closes_open_partial_span_and_clears_ui(self):
         c = self.make_conn([
