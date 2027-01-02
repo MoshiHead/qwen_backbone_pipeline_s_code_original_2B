@@ -31,6 +31,9 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | The base model waiting for the GPU less often (row 30) | `AIDEN_BASE_SYNC=layer` |
 | Waking the base model at the end of a step (row 30) | `AIDEN_BASE_WAKE=poll` |
 | The record of late steps (row 31) | `AIDEN_STEP_TRACE=0` |
+| Leaving the loaded models out of Python's memory clean-up (row 32) | `AIDEN_GC_FREEZE=0` |
+| Showing the words of an answer only once it can be heard (row 33) | `AIDEN_TEXT_WITH_VOICE=0` |
+| Asking for the next piece of speech in time for how long it takes (row 34) | `AIDEN_SPEECH_PACING=fixed` (this is the default with the thinker's own answers) |
 
 ## Root causes and corrections
 
@@ -65,8 +68,11 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | 27 | After an interruption Aiden said "I know that [interrupted by user]" | Fourth GPU run: 8 of the 10 answers about trains. The code wrote the marker "[interrupted by user]" into the base model's memory of its own answer, and the model copied it. Reproduced on a CPU with the real weights. Without the marker it copied the habit of ending in the middle of a sentence ("I don't have a human body or") | Only whole sentences of a cut answer stay in the memory. That it was interrupted, and where, is told with the next question, in the `<ctx>` block that the persona prompt describes. Search results stay, for follow-up questions. An answer with an internal note now fails every test | `L/base_answer.py`, `L/answer_check.py` |
 | 28 | "Yeah, okay." was answered: "Okay, I'm here to help. What would you like to know?" | Same run. The rule looked at whether Aiden was speaking when the transcript arrived, 0.4 s after its last word. Also, a breath in the recording was heard as "Yeah." and became part of the question, which made the answer worse | What counts is whether Aiden was audible when the user began. A lone "yeah" or "okay" later on gets no answer either, unless Aiden has just asked or offered something | `L/turn_control.py`, `L/native_stream.py` |
 | 29 | Aiden spoke on for 0.6 to 1.0 s after a spoken interruption | Same run. The words were checked every 0.38 s. Real recordings through Moonshine: the command is recognised after 0.35 instead of 0.54 s in 11 of 14, never later, and "Yeah, okay." and a noise still do not interrupt | Checked every 0.19 s while Aiden is audible and has not been silenced yet. "Cancel" and "cancelled" are enough on their own. This is more work for the GPU; whether the steps stay under 80 ms has to be measured there | `L/native_stream.py`, `L/turn_control.py` |
-| 30 | The base model writes about 3.1 tokens per second (2.6 words) and Aiden speaks about 2.8, so there is no reserve, and answers have pauses | Fifth GPU run: a token needs 64 ms of work but only about 23 ms of each step are free, so it takes 3 steps, or 4 while the voice is working. The tool router runs the same one-token path without waiting after every layer and needs about 35 ms (47 tokens in 4.1 to 4.3 s, alternating with steps of 52 ms, in all three GPU logs) | The code waited until the GPU was idle before each of the 24 layers, so the CPU could not prepare the next layer meanwhile. Now it leaves a marker behind each layer and waits only if the GPU is more than two layers behind, or before it gives the GPU to the thinker. Also, it no longer asks 1,000 times a second whether the step has ended (4 % of a busy Python thread on a CPU); the end of the step wakes it. The words are the same | `L/rt_sync.py` `Gaps`, `L/stream_worker_2b.py` `gap_settings` |
+| 30 | The base model writes about 3.1 tokens per second (2.6 words) and Aiden speaks about 2.8, so there is no reserve, and answers have pauses | Fifth GPU run: a token needs 64 ms of work but only about 23 ms of each step are free, so it takes 3 steps, or 4 while the voice is working. The tool router runs the same one-token path without waiting after every layer and needs about 35 ms (47 tokens in 4.1 to 4.3 s, alternating with steps of 52 ms, in all three GPU logs) | The code waited until the GPU was idle before each of the 24 layers, so the CPU could not prepare the next layer meanwhile. Now it leaves a marker behind each layer and waits only if the GPU is more than two layers behind, or before it gives the GPU to the thinker. Also, it no longer asks 1,000 times a second whether the step has ended (4 % of a busy Python thread on a CPU); the end of the step wakes it. The words are the same. **Measured in the sixth run: the explanation was mostly wrong.** Waiting was only a few ms per token; see there | `L/rt_sync.py` `Gaps`, `L/stream_worker_2b.py` `gap_settings` |
 | 31 | 8 of 1,084 steps were late, 7 of them together, and the log did not say why | Fifth GPU run | Each step records when it began and how long the audio encoder, starting the thinker and waiting for the GPU took. A late step writes one line with its cause. `/health` and the line `[stream] answers` add up the causes, the tokens per second and the speed of the voice | `L/step_trace.py`, `L/stream_worker_2b.py` |
+| 32 | 13 of the 17 late steps during answers came from two moments in which Python cleaned up its memory for 178 and 194 ms | Sixth GPU run, the record of row 31. A full clean-up looks at every object in the process, also at the hundreds of thousands that belong to the loaded libraries and models | These are left out once everything is loaded (`gc.freeze`). Nothing that is created later is affected. The record also keeps the longest clean-up (`gc_max_ms`) | `L/stream_worker_2b.py`, `L/step_trace.py` |
+| 33 | "Can you explain", a pause, "how rain forms?": the page showed "Rain forms" before the user had finished. It was never spoken, and the complete answer followed | Sixth GPU run. In the fifth run the same early answer was hidden only because the user went on 0.01 s before its first word; this time the word came 0.19 s earlier than that. Speaking already waits for the user (row 25), the text did not | The words appear together with the voice, which is later than before (typically 1.8 s). If the voice fails they are shown all the same. `waited_s` in the event tells the tests when the first word was written | `L/native_stream.py` `_show_text` |
+| 34 | Pauses inside answers, 6 to 10 s in every 100 s of speech | 62 answers of the GPU runs (250 pieces). A piece takes 0.25 s plus 0.49 s per second of speech to make (within 0.1 s for 95 %), but it was asked for when 1 s was left: too late for every piece longer than 1.5 s. Its length was guessed from the number of words, 0.32 s too short on average, and wrong guesses stayed in the count. The limit of row 18 (2.5 s) kept back words that the base model had already written | The length is guessed from the letters, with digits counted as they are read and time for commas. A piece is asked for when the time left is just enough to make it, plus 0.35 s; the speed of the voice is learned while it speaks. Guesses are corrected piece by piece. Up to 4.5 s may be unheard (this is now a realistic number; the old 2.5 s were about 3.3 s). The log has one line for each piece (`[stream] piece`), and the worker counts the pauses itself (`voice` in `/health`). Base answers only | `L/speech_client.py` `VoicePace`, `speech_seconds`, `TextChunker`; `L/stream_worker_2b.py` |
 
 ## The base answer backend (`AIDEN_ANSWER_BACKEND=base`)
 
@@ -86,10 +92,10 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 |---|---|
 | `L/rt_sync.py` | New. Ordered, re-entrant lock; work in the gaps between two steps (rows 23 and 30) |
 | `L/step_trace.py` | New. Where the time of a step goes, and why it was late (row 31) |
-| `L/base_speed.py` | New. Measures the base model's speed on a GPU, old and new way of waiting (notebook, Section 11c) |
-| `L/test_base_speed.py` | New. Tests for rows 30 and 31 with a simulated GPU queue |
+| `L/base_speed.py` | New. Measures the base model's speed on a GPU, old and new way of waiting (notebook, Section 11c, off by default) |
+| `L/test_base_speed.py` | New. Tests for rows 30 to 32, with a simulated GPU queue |
 | `L/speech_worker.py` | New. The voice process, with two voices: `qwen3tts` and `cosyvoice2` |
-| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (row 18) |
+| `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (rows 18 and 34) |
 | `L/cv2_streamer.py` | New file, old code: `CV2Streamer` moved out of `stream_worker_2b.py` unchanged |
 | `L/tts_engine.py` | Copied from the old repository. Changes: the GPU logger is optional, and the length limit follows the text |
 | `L/tts_fast.py` | Copied from the old repository unchanged |
@@ -102,8 +108,8 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | `L/turn_check.py` | New. The same scenarios spoken to the running server with recordings, for a GPU run (notebook, Section 14c) |
 | `L/test_realtime_fixes.py` | New. Tests for the corrections, without GPU or models |
 | `L/test_native_transcript.py` | Five tests added for the server's side of row 23. One test changed for row 25 (two halves are now asked as one question), and one added that keeps the old result with the settings off |
-| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21, 23, 25, 30 and 31. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
-| `L/native_stream.py` | Rows 9 to 11, 17, 23 to 26, 28 and 29; `/health` reports the voice and the LoRA merge |
+| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21, 23, 25, 30 to 32 and 34. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
+| `L/native_stream.py` | Rows 9 to 11, 17, 23 to 26, 28, 29 and 33; `/health` reports the voice and the LoRA merge |
 | `L/voice_worker.py` | Row 12. Interim transcripts now say whether there was speech at all (row 26) |
 | `L/server.py` | Row 14 |
 | `run_server.sh`, `setup_venv.sh`, `download_models.sh`, `run_model.sh` | Row 16, the second environment (`.venv-tts`) and the Qwen3-TTS download |
@@ -135,7 +141,8 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_SPEECH_GPU` | same GPU | GPU index for the voice |
 | `AIDEN_MERGE_LORA` | `1` | Merge the LoRA (about 2.7 GB more GPU memory) |
 | `AIDEN_ADJACENT_REPEATS` | `block` | `allow` = previous behaviour |
-| `AIDEN_MAX_AHEAD_S` | `2.5` | Seconds of unheard speech after which the thinker waits; `0` = no limit |
+| `AIDEN_MAX_AHEAD_S` | `4.5` with `AIDEN_SPEECH_PACING=measured`, else `2.5` | Seconds of unheard speech after which no more words are taken; `0` = no limit |
+| `AIDEN_SPEECH_PACING` | `measured` with `AIDEN_ANSWER_BACKEND=base`, else `fixed` | When the next piece of speech is asked for, see row 34; `fixed` = when 1 s is left, as before |
 | `AIDEN_STOP_LOOPS` | `1` | End a reply that starts to repeat itself |
 | `AIDEN_FEEDBACK_POLICY` | `activity` with `qwen3tts`, `sound` with `cosyvoice2` | What the thinker knows about its own voice |
 | `AIDEN_PREFIX_DATE` | `auto` | `keep`, or a fixed `YYYY-MM-DD` |
@@ -155,12 +162,14 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_BASE_SYNC` | `events` | `base` only: see row 30; `layer` = wait for the GPU after every layer, as before |
 | `AIDEN_BASE_WAKE` | `signal` | `base` only: the end of a step wakes the base model; `poll` = it asks every millisecond, as before |
 | `AIDEN_STEP_TRACE` | `1` | Record the parts of each step and the causes of late ones; `0` = off |
+| `AIDEN_GC_FREEZE` | `1` | Memory clean-ups skip what was loaded at the start; `0` = as before |
+| `AIDEN_TEXT_WITH_VOICE` | `1` | The words of an answer appear when it can be heard; `0` = as soon as they are written |
 
 ## What has been checked
 
 | Check | How | Result |
 |---|---|---|
-| New tests (`test_realtime_fixes.py`) | no model; each of rows 18 to 23 has tests, and the one for row 21 also shows that it fails with the old behaviour | 72 of 72 pass |
+| New tests (`test_realtime_fixes.py`) | no model; each of rows 18 to 23 and 34 has tests, and the one for row 21 also shows that it fails with the old behaviour | 80 of 80 pass, 8 of them for row 34 |
 | Existing tests | no model | `test_runtime_fixes` 19, `test_native_transcript` 18 (6 of them new), `test_transcript_stream` 16 pass. `test_live_session` (11 failures) and `test_page_runtime` (1) fail exactly as in `07aa77d` |
 | LoRA merge | real weights, CPU | 45 of 45 word choices identical; 98.5 % identical choices over the whole prompt |
 | Voice understandable | real Qwen3-TTS in `speech_worker.py`, CPU, one sentence in 5 pieces | word error rate 0.00 (Moonshine) |
@@ -185,7 +194,7 @@ Stop, interruptions and pauses (rows 24 to 29), all on a CPU. For the GPU see "F
 
 | Check | How | Result |
 |---|---|---|
-| `test_turns.py` | real connection code, timed speech, simulated recogniser and worker; with and without a thinker that yields by itself | 17 of 17 pass. With the new settings off, only "How do trains stop?" passes, and the interruption with a new question if the thinker yields |
+| `test_turns.py` | real connection code, timed speech, simulated recogniser and worker; with and without a thinker that yields by itself | 19 of 19 pass. With the new settings off, only "How do trains stop?" passes, and the interruption with a new question if the thinker yields |
 | `turn_check.py` on the real server, rows 24 to 26 | 12 spoken scenarios, two Windows voices; real Moonshine and Silero results, recorded before and replayed with the 0.12 s delay of the GPU run, because recognition takes 3.7 s per sentence on this CPU; stand-in worker | 24 of 24 pass; silent 0.6 to 1.0 s after the command began. With the new settings off (one voice), 9 of 12 fail |
 | The same, rows 24 to 29, stricter rules | 13 scenarios (new: "Yeah, okay." as Aiden finishes); the interrupted answer is checked too, and Aiden must be audible when the command comes | 26 of 26 pass; silent 0.46 to 0.65 s after the command began. With `AIDEN_IGNORE_NODS=0` the new scenario fails. Applied to the texts of the fourth GPU run, the new rules flag all 8 bad answers |
 | Base model alone, real weights (row 27) | the question about trains, interrupted eight times in a row after 3 to 10 words, then asked again; then France | no marker and no broken sentence; the ninth answer is two complete sentences about trains, then "The capital city of France is Paris.". With `AIDEN_INTERRUPTION_NOTE=0` the marker comes back from the fourth time on |
@@ -203,9 +212,37 @@ Fourth run, commit `5d8a388`, rows 1 to 26, Section 14c: all commands were recog
 
 Fifth run, commit `08c1422`, rows 1 to 29, Section 14c: all 13 scenarios behaved correctly, checked against the raw events as well. Silent 0.34 to 0.72 s after the command or question began; no marker in any answer; "Yeah, okay." ignored twice. Steps during answers finished after 57 ms (median) and 68 ms (95 %); 8 of 1,084 above 80 ms, 7 of them in a row at the time of the noise. First audio 2.65 to 3.44 s after the question; 20 pauses inside answers, 6.6 s together, longest 1.29 s. 12.1 GB after the test. Base model 3.1 tokens per second.
 
-Rows 30 and 31, on a CPU with a simulated GPU queue (`test_base_speed.py`): each step still finds the GPU free, also when the GPU is slower than the CPU; reading a prompt never queues more than two layers; with equal shares of CPU and GPU work, more than 1.25 times as many words fit into the same gaps. A small random model with the real step and writer loops writes the same words in both ways, with pauses in the middle of words. **How much faster it is on the RTX 5090 is not known yet.**
+Rows 30 and 31, on a CPU with a simulated GPU queue (`test_base_speed.py`): each step still finds the GPU free, also when the GPU is slower than the CPU; reading a prompt never queues more than two layers; with equal shares of CPU and GPU work, more than 1.25 times as many words fit into the same gaps. A small random model with the real step and writer loops writes the same words in both ways, with pauses in the middle of words.
 
-**Not run on a GPU yet:** rows 30 and 31. Sections 11c and 14d of the notebook compare the old and the new way there, and 14c repeats the spoken scenarios.
+Sixth run, commit `955b9ea`, rows 1 to 31.
+
+| | 13 scenarios: fifth run, this run | Four questions in this run: row 30 off, on |
+|---|---|---|
+| Steps during answers, finished after (median / 95 %) | 56.9 / 68.2 ms, 55.1 / 64.7 ms | 57.6 / 68.4 ms, 54.5 / 63.0 ms |
+| Steps above 80 ms | 8 of 1,084, 11 of 1,064 | 0 of 1,337, 6 of 1,217 |
+| Silence inside answers (longest) | 6.55 s (1.29 s), 3.65 s (0.91 s) | 11.41 s (1.51 s), 7.70 s (1.28 s) |
+| GPU memory | 12.1 GB, 12.1 GB | 12.1 GB, 12.1 GB |
+
+* Words reached the answers only slightly faster (3.0 to 3.2, and 2.7 to 2.8 tokens per second), and first audio is not clearly earlier. The number in the log (`tokens_per_s`, 3.3 to 5.0) is how fast the base model writes while it writes; the limit of row 18 holds the words back.
+* Row 30 was based on a wrong idea. Alone, a token needs 26 ms, and waiting after every layer costs 0.4 ms of that, or 7 ms while the voice works. Between two steps the same token needs 50 to 80 ms, with either way of waiting. Why is not known.
+* In the separate benchmark (Section 11c) one of four runs with the new way reached 137 ms at the 95 % mark, and one of four with the old way 172 ms. The CPU was slow for a moment, and the steps behind it had to catch up.
+* 12 of 13 scenarios passed. The pause inside a question failed (row 33).
+* The answer about the moon is wrong ("a very old and large planet that orbits our sun"), with either way; the check looks for the topic only.
+
+Row 32 on a CPU: with PyTorch, transformers and the tokenizer loaded (194,000 objects), a full clean-up takes 101 to 117 ms, and less than 0.1 ms once they are left out. Row 33: `test_turns.py` has the case; it shows two answers with the setting off and one with it on.
+
+Row 34, **a simulation on a CPU, not a GPU measurement.** It runs the real code that cuts and requests the pieces, with the real answers, and draws the lengths and synthesis times from the 250 pieces of the GPU runs. With the old setting it gives what was measured:
+
+| Silence per 100 s of speech | Old | New |
+|---|---|---|
+| Measured on the RTX 5090, five tests | 6.2 to 9.6 s | not run yet |
+| Simulated, base model 250 to 290 ms per token (as measured when nothing holds it back) | 8.5 to 9.0 s | 3.3 to 3.4 s |
+| Simulated, slower base model (350 to 450 ms) | 13 s | 11 s |
+| Simulated, voice 1.5 times slower | 22 s | 9 s |
+
+Pieces become longer (4.7 instead of 3.6 words), first audio stays the same. Most of the silence that is left comes after the very first piece. Pieces of two words there would remove much of it, but one piece in five would then have only one or two words, so this was not adopted. Simply asking when 2 s are left, with the 4.5 s limit, is as good in the simulation; the measured way was chosen because it follows numbers, long words and the speed of the voice.
+
+**Not run on a GPU yet:** rows 32 to 34. Section 14d of the notebook switches them on one after the other, and 14c repeats the spoken scenarios.
 
 ## Known limits
 

@@ -21,7 +21,7 @@ import stream_worker_2b as SW
 import rt_sync
 from base_answer import BaseAnswer
 from rt_sync import FairLock, Gaps
-from speech_client import TextChunker
+from speech_client import TextChunker, VoicePace, speech_seconds
 
 PAST_BASE = SW.SPECIAL_TOK_START
 
@@ -81,7 +81,8 @@ def runtime(backend='qwen3tts'):
     rt.user_end_id, rt.tool_end_id, rt.tool_tokens, rt.reply_pause = 77, 78, deque(), 0
     rt.writer, rt.go, rt.next_question, rt.armed_tick = None, False, None, 0
     rt.silence_user_codes = np.zeros(8, np.int16)
-    rt.events = []
+    rt.pace, rt.verbose, rt.voice_ticks = None, False, {'speech': 0, 'silent': 0, 'pauses': 0}
+    rt.voice_speed, rt.events = deque(maxlen=200), []
     rt.emit = rt.events.append
     return rt
 
@@ -545,6 +546,155 @@ class PacingTest(unittest.TestCase):
         for _ in range(20):
             c.update('Sure', waiting=True)
         self.assertIsNone(c.take())
+
+
+class MeasuredPaceTest(unittest.TestCase):
+    """AIDEN_SPEECH_PACING=measured. Lengths and times are from the RTX 5090."""
+    REAL = {'I know that trains': 1.34, 'Rain forms when': 1.50, 'water vapor in the air': 1.28,
+            'into liquid water droplets.': 1.83, 'a very old': 1.01, 'is approximately 330 meters': 2.28,
+            'tall, including its antennas.': 2.54, 'and the sound': 0.85, 'at around 300 meters': 1.77}
+
+    def test_length_of_numbers_and_long_words(self):
+        new = [abs(speech_seconds(t) - s) for t, s in self.REAL.items()]
+        old = [abs(TextChunker().estimate_s(t) - s) for t, s in self.REAL.items()]
+        self.assertLess(max(new), 0.6)                       # the same words vary by this much
+        self.assertLess(sum(new), sum(old) / 2)
+        self.assertGreater(speech_seconds('1,083 feet'), speech_seconds('ten feet') + 0.5)
+        self.assertEqual(speech_seconds(' ... '), 0.0)
+
+    def test_a_wrong_guess_does_not_stay_in_the_count(self):
+        pace = VoicePace()
+        for n, guess in ((1, 2.0), (2, 1.0), (3, 1.5)):
+            pace.asked((7, n), guess, 0.0)
+        pace.arrived((7, 1), 1.2, 0.84, 0.9)                 # 0.8 s shorter than expected
+        self.assertEqual(pace.pending_s(), 2.5)
+        pace.arrived((7, 3), 1.5, 0.98, 2.0)                 # piece 2 was silent, nothing came
+        self.assertEqual(pace.pending_s(), 0.0)
+        self.assertEqual(pace.busy_s(2.0), 0.0)
+        pace.asked((7, 4), 1.0, 3.0)
+        pace.asked((8, 1), 1.5, 3.0)                         # the next answer
+        pace.forget(7)
+        self.assertEqual(pace.pending_s(), 1.5)
+
+    def test_it_learns_the_speed_of_the_voice(self):
+        pace = VoicePace()
+        for n in range(10):
+            pace.asked((1, n), 1.0, n)
+            pace.arrived((1, n), 1.0, 1.48, n + 1)           # twice as slow as the RTX 5090
+        self.assertAlmostEqual(pace.work_s(1.0), 1.48, places=2)
+
+    def test_long_pieces_are_asked_for_earlier(self):
+        def asked_at(words):
+            c = TextChunker(pace=VoicePace())
+            c.pieces = 1
+            c.update(words + ' next')
+            left = 4.0
+            while c.take(left) is None:
+                left -= 0.08
+                self.assertGreater(left, 0)
+            return left
+        short, long = asked_at('the old red sun'), asked_at('approximately seventeen thousand passengers')
+        self.assertGreater(long, short + 0.5)
+        for words, left in (('the old red sun', short), ('approximately seventeen thousand passengers', long)):
+            self.assertGreater(left, VoicePace().work_s(speech_seconds(words)) + 0.2)
+
+    class Words:
+        """A decoder for words that are numbered in order."""
+        def __init__(self, text):
+            self.words = text.split(' ')
+
+        def decode(self, ids, **_k):
+            return ' '.join(self.words[int(i)] for i in ids)
+
+    def speak(self, text, measured, limit, word_s=0.33):
+        """The worker's own pacing code, step by step, with a voice that takes as long as the real one."""
+        rt = runtime()
+        rt.tok, rt.writer, clock, job = self.Words(text), mock.MagicMock(), [100.0], None
+        if measured:
+            rt.pace = VoicePace()
+            rt.chunker = TextChunker(pace=rt.pace)
+        rt.max_ahead_s, done, silent, begun, seen = limit, False, 0.0, False, 0
+        rt._ask_next = lambda: None
+        with mock.patch.object(time, 'monotonic', lambda: clock[0]), \
+                mock.patch.object(SW, 'clean', lambda t: t):
+            rt._start_talker()
+            for tick in range(1500):
+                clock[0] += 0.08
+                jobs = [m for m in rt.speech.sent if m['op'] == 'text']
+                if job is None and len(jobs) > seen:
+                    job, seen = jobs[seen], seen + 1
+                    job['s'] = 1.15 * speech_seconds(job['text'])       # longer than expected
+                    job['at'] = clock[0] + 0.25 + 0.49 * job['s']
+                if job and clock[0] >= job['at']:
+                    rt._on_speech({'op': 'audio', 'gen': rt.synth_gen, 'rid': 1, 'tick': 1, 'n': job['n'],
+                                   'ms': 1000 * (0.25 + 0.49 * job['s']), 'dur': job['s'], 'b64': base64.b64encode(
+                                       np.ones(round(job['s'] * SW.RATE), '<i2').tobytes()).decode()})
+                    job, begun = None, True
+                if rt.agent_fb_q:
+                    rt.agent_fb_q.popleft()
+                elif begun and (job or not done):
+                    silent += 0.08
+                elif begun and done and len(jobs) == seen:
+                    break
+                held = rt._ahead_s() > rt.max_ahead_s > 0
+                n = len(rt.reply_tokens)
+                if not done and not held and n < min(len(rt.tok.words), tick * 0.08 / word_s):
+                    rt.reply_tokens.append(n)
+                if rt.talker_running:
+                    rt.chunker.update(rt._reply_text(), waiting=True)
+                    rt._speak_text(tick)
+                    if len(rt.reply_tokens) == len(rt.tok.words):
+                        rt._finish_talker(tick)
+                        done = True
+            else:
+                self.fail('the answer never ended')
+        pieces = [m['text'] for m in rt.speech.sent if m['op'] == 'text']
+        self.assertEqual(' '.join(pieces), text)             # nothing lost, nothing twice
+        return silent, pieces
+
+    TEXT = ('Rain forms when water vapor in the air cools down, usually because it rises and hits a cold surface like '
+            'a mountain or a warm ocean. As it cools, the water vapor turns into tiny liquid droplets that stick '
+            'together to make up clouds. When these droplets get heavy enough, they fall to the ground as rain.')
+
+    def test_fewer_pauses_in_a_whole_answer(self):
+        old, old_pieces = self.speak(self.TEXT, False, 2.5)
+        new, pieces = self.speak(self.TEXT, True, 4.5)
+        self.assertGreater(old, 1.0)                         # the simulation shows the problem
+        self.assertLess(new, old / 2)
+        self.assertLessEqual(len(pieces), len(old_pieces))   # and not by cutting it into bits
+
+    def test_a_low_limit_and_long_words_do_not_stop_the_answer(self):
+        text = 'Internationalization, institutionalization, telecommunications infrastructure notwithstanding.'
+        self.speak(text, True, 1.0)
+
+    def test_the_worker_counts_the_pauses_that_are_heard(self):
+        rt = runtime()
+        rt.user_q, rt.silence_frame, rt.in_pause = deque(), np.zeros(SW.FRAME, np.float32), False
+        rt.mimi = SimpleNamespace(encode=lambda x: torch.zeros(2, 8, 1))
+        frame = np.ones(SW.FRAME, np.float32)
+
+        def steps(n, frames=()):
+            rt.agent_fb_q.extend(frames)
+            for _ in range(n):
+                rt._next_audio_frames()
+        with mock.patch.object(torch.Tensor, 'cuda', lambda x: x):
+            steps(3)                                         # nothing was asked
+            rt.outstanding, rt.talker_started = {1: {}}, {1: 0.0}
+            steps(4)                                         # waiting for the first sound is no pause
+            rt.talker_started = {}
+            steps(8, [frame] * 5)                            # 5 heard, 3 silent
+            steps(6, [frame] * 4)                            # 4 heard, 2 silent
+            rt.outstanding = {}
+            steps(5)                                         # the answer is over
+        self.assertEqual(rt.voice_ticks, {'speech': 9, 'silent': 5, 'pauses': 2})
+
+    def test_what_was_heard_of_a_cut_answer(self):
+        c = TextChunker(pace=VoicePace())
+        words = 'I know that trains are a common way to travel between cities'.split()
+        tail = speech_seconds('travel between cities')
+        self.assertEqual(c.unheard_words(words, tail), 3)
+        self.assertEqual(c.unheard_words(words, 0.0), 0)
+        self.assertEqual(c.unheard_words(words, 99.0), len(words))
 
 
 class LoopTest(unittest.TestCase):

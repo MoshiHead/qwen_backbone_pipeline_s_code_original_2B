@@ -202,6 +202,37 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(out['quiet']['launch'], 42)
         self.assertEqual(out['base_and_voice'], {'steps': 1, 'start': 0.0, 'encoder': 11, 'launch': 50, 'gpu_wait': 1, 'rest': 2.0})
 
+    def test_the_longest_clean_up_is_recorded_even_if_no_step_was_late(self):
+        import gc
+        trace = StepTrace(0.08, lines=0)
+        try:
+            gc.collect()
+            self.assertGreater(trace.summary()['gc_max_ms'], 0)
+        finally:
+            trace.close()
+
+    def test_objects_that_exist_at_the_start_are_left_out_of_the_clean_up(self):
+        """What AIDEN_GC_FREEZE=1 does at start-up, with half a million objects."""
+        import gc
+        loaded = [[i] for i in range(500_000)]
+        took = []
+        try:
+            for freeze in (False, True):
+                if freeze:
+                    gc.freeze()
+                best = min(self._clean_up(gc) for _ in range(3))
+                took.append(best)
+        finally:
+            gc.unfreeze()
+        self.assertEqual(len(loaded), 500_000)
+        self.assertLess(took[1], took[0] / 5, took)
+
+    @staticmethod
+    def _clean_up(gc):
+        t0 = time.perf_counter()
+        gc.collect()
+        return time.perf_counter() - t0
+
     def test_log_lines_are_limited(self):
         self.trace.lines, out = 3, io.StringIO()
         with redirect_stderr(out):

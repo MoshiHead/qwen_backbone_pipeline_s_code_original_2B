@@ -366,6 +366,7 @@ class NativeConnection:
     barge_in_words = 3               # AIDEN_BARGE_IN_WORDS
     join_s = 8.0                     # AIDEN_JOIN_SPEECH_S
     hold_audio = True                # AIDEN_HOLD_WHILE_TALKING
+    text_with_voice = False          # AIDEN_TEXT_WITH_VOICE, on by default, see _init_turns
     ignore_nods = True               # AIDEN_IGNORE_NODS
     barge_in_check_s = 0.19          # AIDEN_BARGE_IN_CHECK_S
     question = None                  # the last request, until its answer has been played
@@ -736,6 +737,7 @@ class NativeConnection:
         self.barge_in_words = int(env('AIDEN_BARGE_IN_WORDS', '3'))
         self.join_s = float(env('AIDEN_JOIN_SPEECH_S', '8'))
         self.hold_audio = env('AIDEN_HOLD_WHILE_TALKING', '1') != '0'
+        self.text_with_voice = env('AIDEN_TEXT_WITH_VOICE', '1') != '0'
         self.ignore_nods = env('AIDEN_IGNORE_NODS', '1') != '0'
         self.barge_in_check_s = max(0.1, float(env('AIDEN_BARGE_IN_CHECK_S', '0.19')))
         self.question = None
@@ -1183,6 +1185,13 @@ class NativeConnection:
             return
         await self._lane_event(msg)
 
+    async def _show_text(self, rid):
+        """Send the words that waited for the voice. `waited_s`: since the first of them."""
+        text, since = (self.responses.get(rid) or {}).pop('unshown', None) or (None, 0)
+        if text:
+            await self.send('partial', epoch=self.epoch, response_id=rid, text=text,
+                            waited_s=round(time.monotonic() - since, 3))
+
     async def _lane_event(self, msg: dict):
         op = msg.get('op')
         rid = int(msg['response_id']) if msg.get('response_id') is not None else None
@@ -1196,6 +1205,7 @@ class NativeConnection:
                     self.stale_events_ignored += 1
                     return
                 st['audio_s'] += float(msg.get('dur') or 0.0)
+                await self._show_text(rid)
             if self.question is not None and self.question['heard'] is None:
                 self.question['heard'] = time.monotonic()
             if not self.streaming:
@@ -1210,6 +1220,12 @@ class NativeConnection:
                 return
             if txt:
                 self.partial_text = self.spoken_text = txt
+                st = self.responses.get(rid)
+                if self.text_with_voice and st is not None and not st['audio_s']:
+                    # The user may still go on with the question: then these words are taken
+                    # back, so they are shown only once the answer can be heard.
+                    st['unshown'] = (txt, (st.get('unshown') or (0, time.monotonic()))[1])
+                    return
                 await self.send('partial', epoch=self.epoch, response_id=rid, text=txt)
         elif op == 'stream_reply':
             txt = str(msg.get('text') or '').strip()
@@ -1240,6 +1256,7 @@ class NativeConnection:
                 if st is None:
                     self.stale_events_ignored += 1
                     return
+                await self._show_text(rid)
                 st['done'] = True
                 st['reason'] = reason
                 if rid == getattr(self, 'active_response_id', None):
@@ -1260,6 +1277,7 @@ class NativeConnection:
                 if self._activate_response(rid) is None:
                     self.stale_events_ignored += 1
                     return
+                await self._show_text(rid)           # no voice: at least the words
             await self.send('stream_error', epoch=self.epoch, response_id=rid,
                             reason=msg.get('reason') or 'synth_error',
                             message=str(msg.get('message') or '')[:240])

@@ -31,7 +31,7 @@ class StepTrace:
         self.tick_s, self.lines = tick_s, lines
         self.rows = deque(maxlen=1500)       # (voice busy, base busy, ms of each part)
         self.causes, self.last, self.late_before = Counter(), deque(maxlen=12), False
-        self._gc_from, self.gc_s = None, 0.0
+        self._gc_from, self.gc_s, self.gc_max_s = None, 0.0, 0.0
         gc.callbacks.append(self._on_gc)
 
     def close(self):
@@ -43,7 +43,8 @@ class StepTrace:
         if phase == 'start':
             self._gc_from = now
         elif self._gc_from is not None:
-            self.gc_s, self._gc_from = self.gc_s + now - self._gc_from, None
+            took, self._gc_from = now - self._gc_from, None
+            self.gc_s, self.gc_max_s = self.gc_s + took, max(self.gc_max_s, took)
 
     def add(self, tick, due, began, ended, parts, voice=False, base=False, overrun=0.0):
         """Times in seconds. `parts`: encoder, launch, gpu_wait, cpu. `overrun`: how long the base
@@ -84,7 +85,8 @@ class StepTrace:
     def summary(self):
         """Median ms of each part, separately for the steps with and without voice work."""
         rows = list(self.rows)
-        out = {'late': {CAUSES[k]: n for k, n in self.causes.most_common()}, 'examples': list(self.last)}
+        out = {'late': {CAUSES[k]: n for k, n in self.causes.most_common()}, 'examples': list(self.last),
+               'gc_max_ms': round(self.gc_max_s * 1000, 1)}     # longest clean-up since the start
         for name, voice, base in (('quiet', False, False), ('base', False, True),
                                   ('voice', True, False), ('base_and_voice', True, True)):
             some = [r[2] for r in rows if r[0] == voice and r[1] == base]

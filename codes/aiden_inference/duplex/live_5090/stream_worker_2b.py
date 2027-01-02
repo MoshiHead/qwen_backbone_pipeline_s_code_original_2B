@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import json
 import math
 import os
@@ -59,7 +60,7 @@ import harness
 from base_answer import BaseAnswer, clean
 from kv_cache import fork
 from rt_sync import FairLock, Gaps
-from speech_client import SpeechClient, TextChunker
+from speech_client import SpeechClient, TextChunker, VoicePace
 from step_trace import StepTrace
 from transcript_stream import ASRTokenQueue, words_text
 
@@ -180,7 +181,14 @@ class StreamRuntime:
         self.stats = deque(maxlen=1500)      # tick times, 2 minutes
         self.late_ticks = self.user_dropped = 0
         # Seconds of speech the thinker may be ahead of what is heard; 0 = no limit.
-        self.max_ahead_s = float(os.environ.get('AIDEN_MAX_AHEAD_S', '2.5'))
+        # When is the next piece of speech asked for? "measured": in time for how long it takes,
+        # see VoicePace. "fixed": when 1 s is left, with a length of 0.32 s per word.
+        self.speech_pacing = os.environ.get('AIDEN_SPEECH_PACING', '').strip() or (
+            'measured' if os.environ.get('AIDEN_ANSWER_BACKEND', '').strip() == 'base' else 'fixed')
+        if self.speech_pacing not in ('measured', 'fixed'):
+            raise ValueError(f'AIDEN_SPEECH_PACING must be measured or fixed, not {self.speech_pacing!r}')
+        self.pace = VoicePace() if self.speech_pacing == 'measured' else None
+        self.max_ahead_s = float(os.environ.get('AIDEN_MAX_AHEAD_S', '').strip() or (4.5 if self.pace else 2.5))
         self.stop_loops = os.environ.get('AIDEN_STOP_LOOPS', '1') != '0'
         # Speak only when something was asked, and only after it has been read completely.
         self.wait_for_question = os.environ.get('AIDEN_WAIT_FOR_QUESTION', '1') != '0'
@@ -205,6 +213,7 @@ class StreamRuntime:
         self.trace = StepTrace(self.tick_s) if os.environ.get('AIDEN_STEP_TRACE', '1') != '0' else None
         self.step_parts = {}
         self.voice_speed = deque(maxlen=200)     # (ms of work, seconds of speech) of each piece
+        self.voice_ticks, self.in_pause = {'speech': 0, 'silent': 0, 'pauses': 0}, False
         # Steps while an answer is written or spoken: (own time, due time to end), 10 minutes.
         self.answering = deque(maxlen=7500)
         self.starts = {'thinker': 0, 'timeout': 0}
@@ -297,7 +306,7 @@ class StreamRuntime:
         self.bridge = None
         if self.speech_backend == 'cosyvoice2':
             self._load_bridge(bridge_ckpt, tok_table_path, d_model, C)
-        self.chunker = TextChunker()
+        self.chunker = TextChunker(pace=self.pace)
 
         # ---------------- Mimi encoders ------------------------------------
         def _load_mimi(nb=8):
@@ -331,6 +340,12 @@ class StreamRuntime:
         self._reset_state()
         self._warm_up()
         self.speech.wait_ready(float(os.environ.get('AIDEN_SPEECH_START_S', '240')))
+        if os.environ.get('AIDEN_GC_FREEZE', '1') != '0':
+            # Python looks through every object it knows when it cleans up, also through those of
+            # the loaded models: 178 and 194 ms on the RTX 5090 pod, in the middle of a step.
+            # What exists now is never freed, so it is left out from here on.
+            gc.collect()
+            gc.freeze()
         self.ready = True
         self.load_s = time.time() - t0
         print(f'[stream] READY load_s={self.load_s:.1f}', file=sys.stderr, flush=True)
@@ -562,6 +577,8 @@ class StreamRuntime:
             self.agent_fb_q.clear()
             self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
             self.reply_s_pending = 0.0
+            if self.pace is not None:
+                self.pace.waiting.clear()
 
     def _emit_response(self, rid, obj):
         """Send a response event, but never before an older response has finished.
@@ -601,7 +618,7 @@ class StreamRuntime:
                     pad[:len(self._agent_pcm_rem)] = self._agent_pcm_rem
                     self.agent_fb_q.append(pad)
                     self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
-                self.reply_s_pending = 0.0
+                self._nothing_pending(rid)
                 end = self.outstanding[rid]
                 if end.get('text'):
                     self.emit({'op': 'stream_reply', 'text': end['text'], 'tick': end['tick'],
@@ -612,15 +629,31 @@ class StreamRuntime:
             elif op == 'error':
                 self._speech_error(rid, str(msg.get('message') or ''))
 
+    def _nothing_pending(self, rid):
+        """No more audio will come for `rid` (sp_lock held). The next answer may have begun."""
+        if self.pace is not None:
+            self.pace.forget(rid)
+        self.reply_s_pending = self.pace.pending_s() if self.pace is not None else 0.0
+
     def _receive_audio(self, pcm16, rid, msg):
         now = time.monotonic()
+        if self.verbose and self.speech_backend == 'qwen3tts':
+            guess = next((w[1] for w in self.pace.waiting if w[0] == (rid, msg.get('n'))), None) if self.pace else None
+            print(f'[stream] piece rid={rid} n={msg.get("n")} dur={msg.get("dur")} '
+                  f'guess={"-" if guess is None else round(guess, 2)} ms={msg.get("ms")} '
+                  f'left={len(self.agent_fb_q) * TICK_S:.2f}s', file=sys.stderr, flush=True)
         if msg.get('ms') and msg.get('dur'):
             self.voice_speed.append((float(msg['ms']), float(msg['dur'])))
         t0 = self.talker_started.pop(rid, None)
         if t0 is not None:
             print(f'[stream] first_audio rid={rid} ms={(now - t0) * 1000:.0f} '
                   f'synth_ms={msg.get("ms")} dur={msg.get("dur")}', file=sys.stderr, flush=True)
-        self.reply_s_pending = max(0.0, self.reply_s_pending - len(pcm16) / RATE)
+        if self.pace is not None:
+            # By piece: an estimate that was wrong does not stay in the count.
+            self.pace.arrived((rid, msg.get('n')), len(pcm16) / RATE, float(msg.get('ms') or 0) / 1000, now)
+            self.reply_s_pending = self.pace.pending_s()
+        else:
+            self.reply_s_pending = max(0.0, self.reply_s_pending - len(pcm16) / RATE)
         for i in range(0, len(pcm16), WIRE_CHUNK):
             part = pcm16[i:i + WIRE_CHUNK]
             self.seq += 1
@@ -636,7 +669,7 @@ class StreamRuntime:
     def _speech_error(self, rid, message):
         tick = int(self.tick_index)
         self.speech_failed = rid
-        self.reply_s_pending = 0.0
+        self._nothing_pending(rid)
         self.emit({'op': 'stream_error', 'reason': 'synth_error', 'response_id': rid,
                    'tick': tick, 'message': message[:240]})
         self.emit({'op': 'stream_done', 'reason': 'synth_error', 'response_id': rid, 'tick': tick})
@@ -661,7 +694,10 @@ class StreamRuntime:
             if self.writer is not None:
                 piece = harness.normalize_for_speech(piece)
             with self.sp_lock:
-                self.reply_s_pending += self.chunker.estimate_s(piece)
+                seconds = self.chunker.estimate_s(piece)
+                self.reply_s_pending += seconds
+                if self.pace is not None:
+                    self.pace.asked((self.talker_response_id, self.chunker.pieces), seconds, time.monotonic())
             if os.environ.get('STREAM_DEBUG') == '1':
                 print(f'[stream] speak t={t} buffered={buffered:.2f}s {piece!r}', file=sys.stderr, flush=True)
             if not self._speak('text', t, text=piece, last=final, n=self.chunker.pieces):
@@ -775,6 +811,9 @@ class StreamRuntime:
         voice = list(self.voice_speed)
         if voice:                            # seconds of work per second of speech
             out['voice_rtf'] = round(sum(ms for ms, _ in voice) / 1000 / max(0.01, sum(s for _, s in voice)), 2)
+        v = self.voice_ticks                 # since the start: what the listener gets
+        out['voice'] = {'speech_s': round(v['speech'] * TICK_S, 1), 'silent_s': round(v['silent'] * TICK_S, 2),
+                        'pauses': v['pauses'], 'pacing': self.speech_pacing}
         if self.trace is not None:
             out['trace'] = self.trace.summary()
         return out
@@ -859,7 +898,7 @@ class StreamRuntime:
         if self.writer is None:
             return
         words = self._reply_text().split() if self.reply_tokens else []
-        unheard = math.ceil(self._ahead_s() / self.chunker.word_s)
+        unheard = self.chunker.unheard_words(words, self._ahead_s())
         self.writer.cancel(' '.join(words[:max(0, len(words) - unheard)]))
         self.go = False
 
@@ -869,6 +908,13 @@ class StreamRuntime:
         with self.sp_lock:
             agent = self.agent_fb_q.popleft() if self.agent_fb_q else None
             waiting = bool(self.outstanding)
+            if agent is not None:
+                self.voice_ticks['speech'] += 1
+                self.in_pause = False
+            elif waiting and min(self.outstanding) not in self.talker_started:     # its audio has begun
+                self.voice_ticks['silent'] += 1
+                self.voice_ticks['pauses'] += not self.in_pause
+                self.in_pause = True
         arms = 0.0 if agent is None else float(np.sqrt(np.mean(agent ** 2)) + 1e-12)
         pair = np.stack([user, self.silence_frame if agent is None else agent])[:, None]
         with torch.no_grad():
@@ -1066,8 +1112,9 @@ class StreamRuntime:
             return 0.0                                   # the bridge works in step with the ticks
         with self.sp_lock:
             voiced = len(self.agent_fb_q) * TICK_S + self.reply_s_pending
-        unsent = len(self.chunker.text[self.chunker.sent:].split())
-        return voiced + unsent * self.chunker.word_s
+        if self.pace is not None and not voiced:
+            return 0.0       # three long words can exceed the limit, and a piece needs four: never wait then
+        return voiced + self.chunker.unsent_s()
 
     def _is_loop(self, tu):
         """Would `tu` complete a phrase that this answer already contains?"""

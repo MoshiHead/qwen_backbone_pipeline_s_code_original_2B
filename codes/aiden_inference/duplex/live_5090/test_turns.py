@@ -31,8 +31,10 @@ PIECE_S = 0.6
 
 
 class Worker:
-    """Answers "<question>" with eight pieces of audio; `yields`: it also reacts to voice itself."""
-    def __init__(self, yields=False, first_s=0.9, pieces=8):
+    """Answers "<question>" with eight pieces of audio; `yields`: it also reacts to voice itself.
+    `words_first_s`: the first words come this long after the question, before their audio."""
+    def __init__(self, yields=False, first_s=0.9, pieces=8, words_first_s=None, broken_voice=False):
+        self.words_first_s, self.broken_voice = words_first_s, broken_voice
         self.first_s, self.pieces, self.yields = first_s, pieces, yields
         self.queue, self.info = asyncio.Queue(), {'answers': 'base', 'native_tools': False}
         self.gen, self.rid, self.busy, self.waiting, self.log = 0, 0, False, None, []
@@ -68,11 +70,21 @@ class Worker:
 
     async def _answer(self, text, gen):
         self.busy, self.speaking, done = True, False, ''
-        await asyncio.sleep(self.first_s)
+        await asyncio.sleep(self.words_first_s or self.first_s)
         if gen != self.gen:
             return
         self.rid, self.speaking = self.rid + 1, True
         rid, pcm = self.rid, base64.b64encode(b'\1\0' * 100).decode()
+        if self.words_first_s:
+            self.queue.put_nowait({'op': 'stream_text', 'response_id': rid, 'text': f'<{text}>'})
+            await asyncio.sleep(self.first_s - self.words_first_s)
+            if gen != self.gen:
+                return
+        if self.broken_voice:
+            self.queue.put_nowait({'op': 'stream_error', 'response_id': rid, 'reason': 'synth_error'})
+            self.queue.put_nowait({'op': 'stream_done', 'response_id': rid, 'reason': 'synth_error'})
+            self.busy = self.speaking = False
+            return
         for i in range(self.pieces):
             done = f'<{text}> part {i}'
             self.queue.put_nowait({'op': 'stream_text', 'response_id': rid, 'text': done})
@@ -302,6 +314,26 @@ class TurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.heard(), [TRAINS, RAIN], 'a question after the answer has begun is a new one')
         self.assertEqual(filler.heard(), ['Actually, ' + RAIN])
         self.assertEqual(take_back.heard(), [])
+
+    async def test_no_words_of_an_answer_that_is_taken_back(self):
+        """GPU run v4: the first words were on the page 0.2 s before the user went on."""
+        script = [('say', 'Can you explain'), ('quiet', 1.0), ('say', 'how rain forms?'), ('quiet', 4)]
+        on, off = await asyncio.gather(*(Scene(script, {'AIDEN_TEXT_WITH_VOICE': v}, words_first_s=0.15).run()
+                                         for v in '10'))
+        shown = lambda s: {e['response_id'] for e in s.events if e['type'] == 'partial'}
+        for s in (on, off):
+            self.assertEqual(s.heard(), ['Can you explain how rain forms?'])
+        self.assertEqual(len(shown(off)), 2, 'without the switch the page shows the answer that is taken back')
+        self.assertEqual(len(shown(on)), 1)
+        kinds = [e['type'] for e in on.events if e['type'] in ('partial', 'stream_audio', 'reply')]
+        self.assertEqual(kinds[:2], ['partial', 'stream_audio'])
+        first = next(e for e in on.events if e['type'] == 'partial')
+        self.assertGreater(first['waited_s'], 0.5)       # the tests need the time of the first word
+
+    async def test_words_without_a_voice_are_still_shown(self):
+        scene, = await self.more([('say', TRAINS), ('quiet', 3)], words_first_s=0.15, broken_voice=True)
+        self.assertEqual(scene.heard(), [])
+        self.assertTrue([e for e in scene.events if e['type'] == 'partial'])
 
     async def test_without_the_hold_it_talks_over_the_user(self):
         script = [('say', 'Can you explain'), ('quiet', 1.35), ('say', 'how rain forms in the desert?'), ('quiet', 2)]
