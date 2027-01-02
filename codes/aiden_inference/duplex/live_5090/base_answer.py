@@ -65,6 +65,9 @@ class BaseAnswer:
         # 0: write "[interrupted by user]" into the history, as before. Aiden then says it aloud.
         self.note_interruptions = os.environ.get('AIDEN_INTERRUPTION_NOTE', '1') != '0'
         self.ms = deque(maxlen=600)          # time of each token
+        self.wait_ms = deque(maxlen=600)     # part of it: waiting for the GPU
+        self.every = deque(maxlen=600)       # seconds from one token to the next, pauses included
+        self.token_at = None
         self.stats = {'answers': 0, 'guard_retries': 0, 'guard_fallbacks': 0}
         self.reset()
 
@@ -285,7 +288,7 @@ class BaseAnswer:
         self.running = version
         work = lambda: time.perf_counter() if self.gaps is None else \
             self.gaps.used_s + time.monotonic() - self.gaps.slice_at        # pauses excluded
-        t0 = work()
+        t0, waited = work(), self.gaps.waited_s if self.gaps else 0.0
         if d.next_id is None:
             part = d.prompt[len(d.fed):len(d.fed) + PREFILL_CHUNK]
             nxt, cache = self._forward(part, d.cache)
@@ -301,6 +304,11 @@ class BaseAnswer:
             return True
         nxt, cache = self._forward([d.next_id], d.cache)
         self.ms.append((work() - t0) * 1000)
+        self.wait_ms.append((self.gaps.waited_s - waited) * 1000 if self.gaps else 0.0)
+        now = time.monotonic()
+        if self.token_at is not None and self.token_at[0] is d:
+            self.every.append(now - self.token_at[1])
+        self.token_at = (d, now)
         with self.lock:
             if self.version == version:
                 d.cache = cache

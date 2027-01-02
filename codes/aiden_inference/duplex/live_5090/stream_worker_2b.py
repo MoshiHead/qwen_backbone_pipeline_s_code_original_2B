@@ -60,6 +60,7 @@ from base_answer import BaseAnswer, clean
 from kv_cache import fork
 from rt_sync import FairLock, Gaps
 from speech_client import SpeechClient, TextChunker
+from step_trace import StepTrace
 from transcript_stream import ASRTokenQueue, words_text
 
 # Moshi's CUDA-graph wrapper fixes the first streamed encoder shape; in live
@@ -195,7 +196,15 @@ class StreamRuntime:
         # Answer anyway this long after a question if the thinker never decides to; 0 = never.
         self.answer_timeout_s = float(os.environ.get('AIDEN_ANSWER_TIMEOUT_S', '1.5'))
         self.writer = None
-        self.gaps = Gaps(self.gpu_lock, self.tick_s, torch.cuda.synchronize if torch.cuda.is_available() else None)
+        # How the base model waits for the GPU and for its turn, see rt_sync.Gaps.
+        self.base_sync = os.environ.get('AIDEN_BASE_SYNC', '').strip() or 'events'
+        self.base_wake = os.environ.get('AIDEN_BASE_WAKE', '').strip() or 'signal'
+        if self.base_sync not in ('events', 'layer') or self.base_wake not in ('signal', 'poll'):
+            raise ValueError('AIDEN_BASE_SYNC must be events or layer, AIDEN_BASE_WAKE signal or poll')
+        self.gaps = Gaps(self.gpu_lock, self.tick_s, **self.gap_settings(self.base_sync, self.base_wake))
+        self.trace = StepTrace(self.tick_s) if os.environ.get('AIDEN_STEP_TRACE', '1') != '0' else None
+        self.step_parts = {}
+        self.voice_speed = deque(maxlen=200)     # (ms of work, seconds of speech) of each piece
         # Steps while an answer is written or spoken: (own time, due time to end), 10 minutes.
         self.answering = deque(maxlen=7500)
         self.starts = {'thinker': 0, 'timeout': 0}
@@ -605,6 +614,8 @@ class StreamRuntime:
 
     def _receive_audio(self, pcm16, rid, msg):
         now = time.monotonic()
+        if msg.get('ms') and msg.get('dur'):
+            self.voice_speed.append((float(msg['ms']), float(msg['dur'])))
         t0 = self.talker_started.pop(rid, None)
         if t0 is not None:
             print(f'[stream] first_audio rid={rid} ms={(now - t0) * 1000:.0f} '
@@ -743,6 +754,17 @@ class StreamRuntime:
             'answering': self._answer_speed(), 'base': self._writer_state(),
         }
 
+    @staticmethod
+    def gap_settings(sync, wake):
+        cuda = torch.cuda.is_available()
+
+        def mark():
+            event = torch.cuda.Event()
+            event.record()
+            return event
+        return {'sync': torch.cuda.synchronize if cuda else None,
+                'mark': mark if cuda and sync == 'events' else None, 'wake': wake == 'signal'}
+
     def _answer_speed(self):
         """Median and p95 in ms of the steps during answers. `step`: the step's own work.
         `done`: from its due time to its end, so waiting for the base model is included."""
@@ -750,13 +772,22 @@ class StreamRuntime:
         out = {'steps': len(rows), 'over_80ms': sum(d > self.tick_s for _, d in rows)}
         for i, name in enumerate(('step', 'done')):
             out[name] = [round(v, 1) for v in self._percentiles([r[i] for r in rows])]
+        voice = list(self.voice_speed)
+        if voice:                            # seconds of work per second of speech
+            out['voice_rtf'] = round(sum(ms for ms, _ in voice) / 1000 / max(0.01, sum(s for _, s in voice)), 2)
+        if self.trace is not None:
+            out['trace'] = self.trace.summary()
         return out
 
     def _writer_state(self):
         if self.writer is None:
             return None
         ms = self._percentiles([v / 1000 for v in list(self.writer.ms)])
-        return {**self.writer.stats, 'token_ms': [round(v, 1) for v in ms], 'forced': self.gaps.forced}
+        tokens, every = len(self.writer.ms), list(self.writer.every)
+        return {**self.writer.stats, 'token_ms': [round(v, 1) for v in ms], 'forced': self.gaps.forced,
+                'tokens_per_s': round(len(every) / sum(every), 2) if every else None,
+                'wait_ms': round(sum(self.writer.wait_ms) / max(1, tokens), 1),
+                'sync': self.base_sync, 'wake': self.base_wake}
 
     # ------------------------------------------------------------ tick step
     def _new_response_id(self) -> int:
@@ -1079,7 +1110,8 @@ class StreamRuntime:
         # ---- audio inputs & activity --------------------------------------
         t_ue = time.perf_counter()
         uc_single, urms, ac_raw, arms, heard, waiting = self._next_audio_frames()
-        self.lat_userenc += time.perf_counter() - t_ue
+        t_enc = time.perf_counter()
+        self.lat_userenc += t_enc - t_ue
         ac_single, valid_agent, aact = self._agent_inputs(t, ac_raw, arms, heard, waiting)
         self.user_rms_hist.append(float(urms))
         ur = np.asarray(self.user_rms_hist, dtype=np.float32)
@@ -1124,7 +1156,7 @@ class StreamRuntime:
                   f'asr_q={self.asr_queue.pending_count} tool_q={len(self.tool_tokens)} '
                   f'user_q={len(self.user_q)} prev_u={self.prev_u} state={state_t}',
                   file=sys.stderr, flush=True)
-        t_thk = time.perf_counter()
+        t_thk, cpu0 = time.perf_counter(), time.thread_time()
         with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.bfloat16):
             # 80 ms derived corpus duplicates the single 80 ms Mimi frame into
             # the two legacy subframe slots for the fusion input.
@@ -1164,7 +1196,9 @@ class StreamRuntime:
 
             floor_lg = self.heads['floor'](h)
             floor_probs_t = torch.softmax(floor_lg.float(), -1)[0]
-            floor_pred = int(floor_lg.argmax(-1).item())
+            t_launched = time.perf_counter()
+            floor_pred = int(floor_lg.argmax(-1).item())      # the first wait for the GPU
+            t_ready = time.perf_counter()
             rc = int(self.heads['resp_ctrl'](h).argmax(-1).item()) if 'resp_ctrl' in self.heads else int(SC.RESP_IDLE)
             tok_logits = S21.combined_logits(
                 h_self + self.fusion.slot_emb[0].unsqueeze(0), self.model, self.fusion)
@@ -1176,6 +1210,8 @@ class StreamRuntime:
             else:
                 tu = self._pick_token(tok_logits[0])
             floor_probs = [float(x) for x in floor_probs_t.detach().cpu().tolist()]
+        self.step_parts = {'encoder': t_enc - t_ue, 'launch': t_launched - t_thk,
+                           'gpu_wait': t_ready - t_launched, 'cpu': time.thread_time() - cpu0}
         self.lat_sum += time.perf_counter() - t_thk
         self.lat_n += 1
 
@@ -1504,11 +1540,16 @@ class StreamRuntime:
             if now < next_t:
                 time.sleep(min(0.01, next_t - now))
                 continue
+            voice, began, self.step_parts = self.reply_s_pending > 0, now, {}
             try:
                 with self.gpu_lock:
+                    began = time.monotonic()
                     self.step_tick()
             except Exception:
                 traceback.print_exc(file=sys.stderr)
+            if self.trace is not None and self.ready:
+                self.trace.add(self.tick_index - 1, next_t, began, time.monotonic(), self.step_parts, voice=voice,
+                               base=self.writer is not None and self.writer.has_work(), overrun=self.gaps.overrun_s)
             if self.stats and (self.talker_running or (self.writer is not None and self.writer.has_work())):
                 self.answering.append((self.stats[-1], time.monotonic() - next_t))
             if self.verbose and self.tick_index % 100 == 0:
@@ -1520,7 +1561,7 @@ class StreamRuntime:
                 self.late_ticks += 1
             if time.monotonic() - next_t > 1.0:
                 next_t = time.monotonic() + max(0.0, self.tick_s)
-            self.gaps.next_tick_at = next_t
+            self.gaps.step_done(next_t)
 
     def run_writer(self):
         """Base backend: works only in the free time between two ticks, in pieces of one layer.
@@ -1532,6 +1573,7 @@ class StreamRuntime:
         while not self.stop_flag.is_set():
             draft = self.writer.draft
             if not self.writer.has_work() or draft is not None and len(draft.out) >= BASE_RESERVE:
+                self.writer.token_at = None  # a rest, not a slow word
                 time.sleep(0.004)
                 continue
             gaps.enter()
