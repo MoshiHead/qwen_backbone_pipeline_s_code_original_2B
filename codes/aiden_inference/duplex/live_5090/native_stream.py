@@ -857,6 +857,20 @@ class NativeConnection:
             return f'{self.topic_subject} {self.topic_aspect or "price"} today'.lower()[:256]
         return None
 
+    def _base_answers(self):
+        """The worker's base model writes the answers and asks for tools itself."""
+        return (getattr(self.demo.stream, 'info', None) or {}).get('answers') == 'base'
+
+    def _send_tool_result(self, name, args, result, envelope, full=None):
+        tool = {'name': name, 'args': args, 'result': result, 'envelope': envelope}
+        if self._base_answers():
+            # The base model gets everything that was found. The thinker only has to know
+            # that something came back, and reads 2 tokens per step: keep its part short.
+            tool['full'] = full if full is not None else result
+            short = str(result.get('answer') or result.get('message') or result.get('status') or '')[:100]
+            tool['envelope'] = make_envelope(name, {}, {'answer': short} if short else result)
+        self.demo.stream.send({'op': 'tool_result', 'tool': tool})
+
     async def _route_and_run(self, text: str, epoch: int, turn_seq: int):
         def stale():
             return self.closed or epoch != self.epoch or turn_seq != self.turn_seq
@@ -867,8 +881,12 @@ class NativeConnection:
         if q and self.demo.web_search:
             self.last_tool_at = time.monotonic()
             self.turn_tool_done = True
+            if self._base_answers():
+                self.demo.stream.send({'op': 'tool_pending', 'name': 'web_search'})
             await self._run_search(q, epoch, turn_seq=turn_seq)
             return
+        if self._base_answers():
+            return                       # a tool call, if any, comes as `stream_tool`
         # 2) Native duplex fc_dec gets first refusal on ordinary tool calls.
         # Give its tool tick/FC decoder time to arrive before falling back to
         # the LoRA-off XML router, otherwise the fallback would steal the turn.
@@ -911,6 +929,7 @@ class NativeConnection:
         q = str(query)[:256]
         await self.send('tool', stage='pending', name='web_search',
                         args={'query': q}, epoch=epoch)
+        raw = None
         try:
             raw = await self.demo.web_search(q)
             comp = LS.compact_search(raw)
@@ -923,9 +942,7 @@ class NativeConnection:
         env = make_envelope('web_search', {'query': q}, comp)
         self.flat_history.append({'role': 'tool', 'content': env})
         if env:
-            self.demo.stream.send({'op': 'tool_result', 'tool': {
-                'name': 'web_search', 'args': {'query': q},
-                'result': comp, 'envelope': env}})
+            self._send_tool_result('web_search', {'query': q}, comp, env, full=raw or comp)
 
     # ---------------- worker events ---------------------------------------
     async def on_lane(self, msg: dict):
@@ -1053,14 +1070,18 @@ class NativeConnection:
                 self.stale_events_ignored += 1
                 return
             validated = validate_tool_call(msg.get('name'), msg.get('args'))
+            base = self._base_answers()
             if (validated and not self.turn_tool_done
-                    and time.monotonic() - self.last_tool_at >= 2.5):
+                    and (base or time.monotonic() - self.last_tool_at >= 2.5)):
                 call_name, call_args = validated
                 self.last_tool_at = time.monotonic()
                 self.turn_tool_done = True
                 self.spawn(self._handle_tool({'name': call_name, 'args': call_args},
                                              turn_epoch=self.epoch,
                                              turn_seq=self.turn_seq))
+            elif base and not self.turn_tool_done:       # the answer waits for a result
+                self._send_tool_result(str(msg.get('name')), {}, {
+                    'status': 'error', 'message': 'This tool call is not valid.'}, '')
         elif op in ('asr_final', 'asr_revision'):
             print(f'[native] {op} applied={msg.get("applied")} '
                   f'revision={msg.get("revision")} rev={msg.get("rev")} '
@@ -1106,8 +1127,7 @@ class NativeConnection:
         env = make_envelope(name, args, res)
         self.flat_history.append({'role': 'tool', 'content': env})
         if env:
-            self.demo.stream.send({'op': 'tool_result', 'tool': {
-                'name': name, 'args': args, 'result': res, 'envelope': env}})
+            self._send_tool_result(name, args, res, env)
 
     # ---------------- browser JSON ----------------------------------------
     async def message(self, data: dict):

@@ -15,6 +15,10 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | The limit on speech written ahead | `AIDEN_MAX_AHEAD_S=0` |
 | Ending a reply that repeats itself | `AIDEN_STOP_LOOPS=0` |
 | The date in the prompt | `AIDEN_PREFIX_DATE=keep` |
+| Waiting for a complete question before speaking | `AIDEN_WAIT_FOR_QUESTION=0` |
+| Going back in the thinker's memory after Stop | `AIDEN_STOP_REWIND=0` |
+| Answers written by the base model | `AIDEN_ANSWER_BACKEND=thinker` (this is the default) |
+| Answering without the thinker's decision, base backend only | `AIDEN_ANSWER_TIMEOUT_S=0` |
 
 ## Root causes and corrections
 
@@ -36,24 +40,44 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | 14 | `server.py` started on its own used 4B defaults (160 ms step, 4B paths) with the 2B model | Code | `--profile 2b` is the default for the native engine, `4b` for the legacy one | `L/server.py` |
 | 15 | The thinker writes no space before numbers and new sentences ("at15 degrees", "per hourIt is"), which a voice reads wrongly | Sample windows and replays | The space is put back for the page and the voice | `L/stream_worker_2b.py` `dedup_text` |
 | 16 | `setup_venv.sh` forgot packages that CosyVoice2 imports; `download_models.sh` did not fetch the Aiden checkpoints; the scripts expected `code/`, GitHub has `codes/` | The server could not start from a clone | Fixed | `setup_venv.sh`, `download_models.sh`, `run_server.sh`, `run_model.sh` |
-| 17 | Stop only cancelled the audio, so the thinker could finish its old sentence as a new reply. A message typed while Aiden spoke did not interrupt it | Code; replays | Stop tells the thinker that its reply was dropped, as after a spoken interruption. A typed message during a reply stops it first. Whether the thinker then answers it is not reliable, see "Known limits" | `L/stream_worker_2b.py` `stop_reply`, `L/native_stream.py` |
+| 17 | Stop only cancelled the audio. A message typed while Aiden spoke did not interrupt it | Code; replays | A typed message during a reply stops it first. Stop tells the thinker that its reply was dropped. **This alone did not fix the leak of old words into the next answer: it only muted them for a while. Row 21 has the real cause** | `L/stream_worker_2b.py` `stop_reply`, `L/native_stream.py` |
 | 18 | The thinker wrote up to three times faster than the voice can speak. Since the voice became a separate process, nothing slowed the thinker down, and the unheard speech grew without limit | First GPU run: 37 s, then 60.8 s of speech waiting. In training, words come at speaking pace | No new word while more than 2.5 s of speech is unheard; the thinker gets a blank and says the word later. These ticks do not count as a pause. `qwen3tts` only, the bridge works in step with the ticks | `L/stream_worker_2b.py` `_ahead_s`, `L/speech_client.py` |
 | 19 | The thinker went round and round through the same three sentences and never stopped. Row 2 cannot see this, because no word follows itself | First GPU run: the three rain sentences without end | When six tokens in a row come back in the same answer, the repeated start is dropped, the reply ends, and the thinker stays quiet until a new message or tool result arrives. **The cause is the model. This limits the effect and does not cure it** | `L/stream_worker_2b.py` `_is_loop`, `_end_loop` |
+| 20 | Aiden spoke without being asked, and began answers before the question was over | Second GPU run: "It's funny how the same atmosphere ..." 1.9 s before the end of the question. Replay with pure silence: the same sentence from step 7 on, with and without the merged LoRA, the new date and the lowered RESPOND threshold, so it comes from the model. In the training samples 6 of 8 replies begin before the last word of the question | Words are blocked until `<\|user_end\|>` or a complete tool result has been read. One question allows one reply; a reply may pause for up to 12 steps, because the training marks every pause inside an answer as its end | `L/stream_worker_2b.py` `_may_speak`, `_new_input` |
+| 21 | After Stop, the rest of the old sentence came out as the next answer | Reproduced with the real model: Stop at "Rain forms when", then "What is the capital city of France?" gave "when droplets grow too heavy to stay suspended". `reply_tokens`, the text chunker, the queue of the voice process and `dropping` were all cleared correctly. What remained is the thinker's own memory (key/value cache), which ended in an unfinished sentence | A restore point of the memory is kept when a question begins. Stop goes back to it, so the thinker forgets the stopped reply and its question. Same replay afterwards: "The capital of France is Paris" | `L/stream_worker_2b.py` `_remember`, `_forget_reply`, `L/kv_cache.py` |
+| 22 | The tests passed an answer that began 1.9 s early and a web answer that made no sense | Second GPU run | A reply now fails if it starts before the question ends, is off topic, has the wrong number, repeats itself, or is spoken although nothing was asked. The wrong answers of that run are test cases | `L/answer_check.py`, tests, notebook |
+| 23 | The thinker's answers are mostly wrong or broken; the same Qwen weights without its LoRA answer well | Second GPU run; replays | New, **off by default**: `AIDEN_ANSWER_BACKEND=base`. See the next section | `L/base_answer.py`, `L/stream_worker_2b.py`, `L/native_stream.py` |
+
+## The base answer backend (`AIDEN_ANSWER_BACKEND=base`)
+
+* The thinker still listens, decides when to answer (RESPOND) and when to stop (YIELD). Its own words are not used.
+* The words come from the original Qwen3.5-2B weights, which are in GPU memory anyway for tool routing. No second model. Prompt: the stored persona and tools, the conversation, and tool results.
+* Writing starts as soon as the transcript arrives, speaking when the thinker has read the question and decided to answer. If it does not decide within 1.5 s, the answer starts anyway (`AIDEN_ANSWER_TIMEOUT_S`). The log counts both cases (`starts`).
+* Each word is also given to the thinker as the word it has just said, one token per step, so its memory matches what is heard, and pacing (row 18), loop ending (row 19), Stop and interruption work as before.
+* The base model only works in the free time between two 80 ms steps. One token takes longer than that gap, so it pauses between two layers, gives the GPU to the thinker, and continues in the middle of the token (`L/rt_sync.py` `Gaps`). Only when there was no gap for 4 steps does it run without one; the log counts that (`forced`).
+* Stop, an interruption and a reset cancel it, even in the middle of a token. It remembers the part of the answer that was heard, marked as interrupted.
+* Web search: no word before the result is there. The base model gets the answer and all sources with their excerpts, the thinker only a short note. The checks from `harness.py` run on every word before it is spoken, with the last three words held back: refusal, and numbers that are in no result. If nothing has been said yet, a failed answer is written once more, then replaced by the search engine's own answer. Otherwise Aiden says that it is not sure about the number. Results that are too old are marked as not current.
+* The separate tool router does not run with this backend; the base model asks for a tool in the answer itself.
+* `qwen3tts` voice only. The CosyVoice2 bridge needs the hidden states of the thinker's own words.
 
 ## Every changed file
 
 | File | Change |
 |---|---|
-| `L/rt_sync.py` | New. Ordered, re-entrant lock |
+| `L/rt_sync.py` | New. Ordered, re-entrant lock; work in the gaps between two steps (row 23) |
 | `L/speech_worker.py` | New. The voice process, with two voices: `qwen3tts` and `cosyvoice2` |
 | `L/speech_client.py` | New. Starts, restarts and feeds the voice process; decides when text is ready to be spoken (row 18) |
 | `L/cv2_streamer.py` | New file, old code: `CV2Streamer` moved out of `stream_worker_2b.py` unchanged |
 | `L/tts_engine.py` | Copied from the old repository. Changes: the GPU logger is optional, and the length limit follows the text |
 | `L/tts_fast.py` | Copied from the old repository unchanged |
 | `L/speech_gate.py` | Copied from the old repository. Change: uses the `silero-vad` package when `faster-whisper` is absent |
+| `L/kv_cache.py` | New. Cheap restore points of the model's memory (rows 21 and 23) |
+| `L/answer_check.py` | New. The questions and rules for a good answer, used by the tests and the notebook (row 22) |
+| `L/base_answer.py` | New. The base answer backend (row 23) |
 | `L/test_realtime_fixes.py` | New. Tests for the corrections, without GPU or models |
-| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15 and 17 to 19. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay |
-| `L/native_stream.py` | Rows 9 to 11 and 17; `/health` reports the voice and the LoRA merge |
+| `L/test_native_transcript.py` | Five tests added for the server's side of row 23 |
+| `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21 and 23. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
+| `L/native_stream.py` | Rows 9 to 11, 17 and 23; `/health` reports the voice and the LoRA merge |
 | `L/voice_worker.py` | Row 12 |
 | `L/server.py` | Row 14 |
 | `run_server.sh`, `setup_venv.sh`, `download_models.sh`, `run_model.sh` | Row 16, the second environment (`.venv-tts`) and the Qwen3-TTS download |
@@ -90,13 +114,17 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_FEEDBACK_POLICY` | `activity` with `qwen3tts`, `sound` with `cosyvoice2` | What the thinker knows about its own voice |
 | `AIDEN_PREFIX_DATE` | `auto` | `keep`, or a fixed `YYYY-MM-DD` |
 | `AIDEN_VAD_GATE` | `1` | Speech gate |
+| `AIDEN_WAIT_FOR_QUESTION` | `1` | Speak only after a complete question or tool result |
+| `AIDEN_STOP_REWIND` | `1` | Stop also undoes the reply in the thinker's memory |
+| `AIDEN_ANSWER_BACKEND` | `thinker` | `base` = the same model without the LoRA writes the answers |
+| `AIDEN_ANSWER_TIMEOUT_S` | `1.5` | `base` only: answer this long after the question even if the thinker does not decide to; `0` = never |
 
 ## What has been checked
 
 | Check | How | Result |
 |---|---|---|
-| New tests (`test_realtime_fixes.py`) | no model | 34 of 34 pass |
-| Existing tests | no model | `test_runtime_fixes` 19, `test_native_transcript` 12, `test_transcript_stream` 16 pass. `test_live_session` (11 failures) and `test_page_runtime` (1) fail exactly as in `07aa77d` |
+| New tests (`test_realtime_fixes.py`) | no model; each of rows 18 to 23 has tests, and the one for row 21 also shows that it fails with the old behaviour | 68 of 68 pass |
+| Existing tests | no model | `test_runtime_fixes` 19, `test_native_transcript` 17 (5 of them new), `test_transcript_stream` 16 pass. `test_live_session` (11 failures) and `test_page_runtime` (1) fail exactly as in `07aa77d` |
 | LoRA merge | real weights, CPU | 45 of 45 word choices identical; 98.5 % identical choices over the whole prompt |
 | Voice understandable | real Qwen3-TTS in `speech_worker.py`, CPU, one sentence in 5 pieces | word error rate 0.00 (Moonshine) |
 | Loops | real weights, CPU, one held-out window | word error rate 1.05 to 0.32 |
@@ -105,13 +133,30 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | CosyVoice2 in the new speech process | real weights, CPU, 36 tokens | 1.44 s of audio, complete and in order |
 | Web server, speech recognition, speech gate, Stop, typed messages | real server and Moonshine, stand-in thinker, CPU | works |
 
-**First GPU run (RunPod, before rows 18 and 19):** 55 ms per step (median), 63 ms (95 %), limit 80 ms; no microphone frames lost; the thinker and the voice run together; spoken interruption works. It also showed rows 18 and 19. 111 steps were late; the number did not grow in the part of the log that was sent, and the cause is not known.
+Base answer backend (row 23), all on a CPU with the real weights, simulated time and a stand-in voice; the base model got one token every second step:
 
-**Not checked on a GPU yet:** rows 18 and 19, the corrected live test of the notebook, and a live conversation in the browser. First-audio delay and GPU memory are printed by Sections 11 and 14, but those lines have not been seen.
+| Case | Result |
+|---|---|
+| Spoken: "Tell me what you know about trains." | silent before; first word 4 steps after the transcript: "Trains are a wonderful way to travel, especially for long distances, and they can be quite comfortable and quiet. They are also very efficient for moving large numbers of people and goods." |
+| Stop in the middle of an answer, then "What is the capital city of France?" | silent after Stop; "The capital city of France is Paris." |
+| Spoken interruption "Explain how rain forms." | stops 6 steps (0.5 s) after the user starts; "Rain forms when water vapor in the air cools down and turns into liquid ..." |
+| Web search, canned result about the Eiffel Tower | silent until the result; first word 18 steps (1.4 s) after it: "The Eiffel Tower stands at 330 meters tall, including its antennas. It was originally built at 312 meters, but a new antenna was added in ..." |
+| The real step loop and writer threads together, one step stretched to 6 s | same words with and without pauses inside a token (9 pauses); Stop works; no word afterwards |
+| Who started the replies | the thinker every time, the 1.5 s timeout never |
+
+**Timing simulation, not a GPU measurement** (real scheduling code, sleeps instead of GPU work, steps of 57 ms as measured below): running whole tokens between steps would exceed 80 ms at the 95 % mark as soon as a token takes about 30 ms. With pauses between layers no step was late for tokens of 20 to 60 ms, and words still came at speaking pace.
+
+**GPU runs (RunPod, RTX 5090).** First run, before rows 18 and 19: 55 ms per step (median), 63 ms (95 %). Second run, with rows 1 to 19 and the thinker writing the answers: 57 ms and 66 ms, 185 late steps (most of them while the tool router ran), no microphone frames lost, 10.8 to 11.7 GB of GPU memory, 1.6 s from the first word to audio (worst 2.9 s), at most 5.0 s of speech waiting, voice word error rate 0 to 0.11. Stop worked. The answers were wrong; see rows 20 to 23.
+
+**Not run on a GPU yet:** rows 20 to 23. Above all it is unknown whether steps stay under 80 ms while the base model writes, how long the first audio takes with it, and how much memory it needs. Section 14b of the notebook measures this for both backends and saves the raw numbers.
 
 ## Known limits
 
 * The thinker is an early checkpoint. It still makes wrong statements, leaves words out and starts sentences badly. It also keeps talking after the answer is complete, until it repeats itself (row 19). The first answer of a conversation is usually better than the following ones.
 * A message typed while Aiden speaks stops the reply but was answered in only one of three replays: the thinker reacts to the sound of a voice. Speaking, or typing after the reply, avoids this.
 * With `qwen3tts` the thinker does not hear the content of its own speech. To hear itself it needs a voice within about 0.3 s, or training with longer delays.
+* After Stop the thinker forgets the stopped question as well (row 21).
+* `base`: it is a 2B model. Answers are sensible but not always right, and it sometimes says it cannot check something instead of using a tool ("What is the weather in Paris tomorrow?" in one test).
+* `base`: numbers are only checked against tool results. Facts from the model's own memory are not checked.
+* "On topic" in the tests is a keyword check, not a check of facts.
 * The talker bridge is bypassed, not repaired.

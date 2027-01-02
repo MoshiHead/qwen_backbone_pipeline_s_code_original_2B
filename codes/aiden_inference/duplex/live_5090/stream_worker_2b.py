@@ -55,7 +55,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from rt_sync import FairLock
+import harness
+from base_answer import BaseAnswer, clean
+from kv_cache import fork
+from rt_sync import FairLock, Gaps
 from speech_client import SpeechClient, TextChunker
 from transcript_stream import ASRTokenQueue, words_text
 
@@ -96,6 +99,8 @@ BLANK_TIMEOUT = 16           # 1.28 s at 80 ms (wall-clock match to 8x160 ms)
 SILENT_TIMEOUT = 16
 TOOL_TOKENS_PER_TICK = 2
 WIRE_CHUNK = int(0.48 * RATE)   # audio is sent to the browser in pieces of at most 480 ms
+REPLY_PAUSE_TICKS = 12       # an answer may pause this long (1 s) between two sentences
+BASE_RESERVE = 24            # base model: this many unread tokens are enough for now
 LOOP_TOKENS = 6              # this many tokens said before in the same answer = a loop
 BRIDGE_MACRO_TICKS = 2       # 2B bridge was trained at 160 ms (4 CV2 tokens/tick)
 MAX_FLOOR_NAME = {v: k for k, v in S21.NAME_ID.items()}
@@ -176,7 +181,24 @@ class StreamRuntime:
         # Seconds of speech the thinker may be ahead of what is heard; 0 = no limit.
         self.max_ahead_s = float(os.environ.get('AIDEN_MAX_AHEAD_S', '2.5'))
         self.stop_loops = os.environ.get('AIDEN_STOP_LOOPS', '1') != '0'
+        # Speak only when something was asked, and only after it has been read completely.
+        self.wait_for_question = os.environ.get('AIDEN_WAIT_FOR_QUESTION', '1') != '0'
+        self.stop_rewind = os.environ.get('AIDEN_STOP_REWIND', '1') != '0'
         self.no_adjacent_repeats = os.environ.get('AIDEN_ADJACENT_REPEATS', 'block') != 'allow'
+        # Who writes the answers: the thinker itself, or the same model without its LoRA.
+        self.answer_backend = os.environ.get('AIDEN_ANSWER_BACKEND', '').strip() or 'thinker'
+        if self.answer_backend not in ('thinker', 'base'):
+            raise ValueError(f'AIDEN_ANSWER_BACKEND must be thinker or base, not {self.answer_backend!r}')
+        if self.answer_backend == 'base' and speech_backend != 'qwen3tts':
+            raise ValueError('AIDEN_ANSWER_BACKEND=base needs AIDEN_SPEECH_BACKEND=qwen3tts: the '
+                             'CosyVoice2 bridge speaks from the hidden states of the thinker\'s own words')
+        # Answer anyway this long after a question if the thinker never decides to; 0 = never.
+        self.answer_timeout_s = float(os.environ.get('AIDEN_ANSWER_TIMEOUT_S', '1.5'))
+        self.writer = None
+        self.gaps = Gaps(self.gpu_lock, self.tick_s, torch.cuda.synchronize if torch.cuda.is_available() else None)
+        # Steps while an answer is written or spoken: (own time, due time to end), 10 minutes.
+        self.answering = deque(maxlen=7500)
+        self.starts = {'thinker': 0, 'timeout': 0}
         if speech_backend not in ('qwen3tts', 'cosyvoice2'):
             raise ValueError(f'unknown speech backend {speech_backend!r}')
         self.speech_backend = speech_backend
@@ -187,6 +209,7 @@ class StreamRuntime:
         self.speech = SpeechClient(speech_backend, speech_python or sys.executable,
                                    self._on_speech)
         self.stop_flag = threading.Event()
+        self.gaps.stopped = self.stop_flag.is_set
         # Incremented in stdin immediately on Stop so an active route burst can
         # abort between decode tokens without waiting for gpu_lock first.
         self.stop_seq = 0
@@ -203,6 +226,7 @@ class StreamRuntime:
         self.silence_id = int(self.tok.convert_tokens_to_ids('<|silence|>'))
         self.user_start_id = int(self.tok.convert_tokens_to_ids('<|user_start|>'))
         self.user_end_id = int(self.tok.convert_tokens_to_ids('<|user_end|>'))
+        self.tool_end_id = int(self.tok.convert_tokens_to_ids('</tool_response>'))
         self.WEB_SEARCH_SCHEMA = None
 
         # ---------------- prefix (persona + tool schemas) ------------------
@@ -292,6 +316,9 @@ class StreamRuntime:
         self.response_seq = 0
         self.outstanding = {}            # response id -> True until its last audio arrived
         self.deferred = deque()          # events of later responses, held back in order
+        if self.answer_backend == 'base':
+            self.writer = BaseAnswer(self.model, self.tok, self.lora_on, self._router_prefix(), self.emit)
+            self.writer.prepare()
         self._reset_state()
         self._warm_up()
         self.speech.wait_ready(float(os.environ.get('AIDEN_SPEECH_START_S', '240')))
@@ -301,7 +328,7 @@ class StreamRuntime:
         sys.stdout = self._real_stdout
         self.emit({'op': 'ready', 'step': ck.get('step'),
                    'load_s': round(self.load_s, 1), 'profile': '2b_80ms',
-                   'native_tools': False, 'speech': self.speech.info,
+                   'native_tools': False, 'answers': self.answer_backend, 'speech': self.speech.info,
                    'lora': self.lora_report})
 
     def _load_bridge(self, bridge_ckpt, tok_table_path, d_model, C):
@@ -472,6 +499,11 @@ class StreamRuntime:
                                        self.user_end_id)
         self.turn_words = []             # word tokens since the last new input
         self.loop_hold = self.paced = False
+        self.armed = False               # a complete question or tool result waits for its answer
+        self.cut_short = False           # say nothing before a new RESPOND decision
+        self.unfinished = False          # the memory ends in an interrupted sentence
+        self.before_question = None      # restore point of the memory, for Stop
+        self.reply_pause = 0             # ticks left in which the last answer may go on
         self.tool_tokens = deque()       # queued tool-envelope tokens, 4/tick
         self.tool_calls_seen = deque(maxlen=16)
         self.last_call_tick = -100
@@ -489,6 +521,11 @@ class StreamRuntime:
         self.lat_userenc = 0.0
         self._agent_pcm_rem = np.zeros((0,), dtype=np.float32)
         self.chunker.reset()
+        self.go = False                  # base backend: the current question may be answered
+        self.armed_tick = 0
+        self.next_question = None        # asked while an answer was being spoken
+        if self.writer is not None:
+            self.writer.reset()
         self._cancel_synth()
 
     def _reset_bridge(self):
@@ -610,6 +647,8 @@ class StreamRuntime:
             piece = self.chunker.take(buffered, final=final)
             if piece is None:
                 return
+            if self.writer is not None:
+                piece = harness.normalize_for_speech(piece)
             with self.sp_lock:
                 self.reply_s_pending += self.chunker.estimate_s(piece)
             if os.environ.get('STREAM_DEBUG') == '1':
@@ -665,7 +704,18 @@ class StreamRuntime:
                    'queued': int(res['queued']),
                    'pending_after': int(res['pending_after']),
                    'text': words_text(words, text)})
+        self.ask_writer(words_text(words, text))
         return res
+
+    def ask_writer(self, text):
+        """Base backend: a complete question. Writing starts now, speaking when the thinker agrees."""
+        if self.writer is None or not str(text or '').strip():
+            return
+        with self.writer.lock:
+            if self.talker_running:          # answer it after the current answer
+                self.next_question = f'{self.next_question or ""} {text}'.strip()
+            else:
+                self.writer.question(text)
 
     def queue_tool_result(self, tool: dict):
         env = tool.get('envelope') or S21.tool_envelope(tool)
@@ -674,6 +724,8 @@ class StreamRuntime:
             self.tool_tokens.extend(int(i) for i in ids)
             self.emit({'op': 'stream_tool_result', 'name': tool.get('name'),
                        'tokens': len(ids)})
+        if self.writer is not None:
+            self.writer.tool_result(tool.get('name'), tool.get('args'), tool.get('full') or tool.get('result'))
 
     def request_state(self):
         return {
@@ -687,7 +739,24 @@ class StreamRuntime:
             'late_ticks': self.late_ticks, 'mic_dropped': self.user_dropped,
             'speech_waiting': len(self.outstanding), 'own_voice_frames': len(self.agent_fb_q),
             'lora': self.lora_report,
+            'answers': self.answer_backend, 'starts': dict(self.starts),
+            'answering': self._answer_speed(), 'base': self._writer_state(),
         }
+
+    def _answer_speed(self):
+        """Median and p95 in ms of the steps during answers. `step`: the step's own work.
+        `done`: from its due time to its end, so waiting for the base model is included."""
+        rows = list(self.answering)
+        out = {'steps': len(rows), 'over_80ms': sum(d > self.tick_s for _, d in rows)}
+        for i, name in enumerate(('step', 'done')):
+            out[name] = [round(v, 1) for v in self._percentiles([r[i] for r in rows])]
+        return out
+
+    def _writer_state(self):
+        if self.writer is None:
+            return None
+        ms = self._percentiles([v / 1000 for v in list(self.writer.ms)])
+        return {**self.writer.stats, 'token_ms': [round(v, 1) for v in ms], 'forced': self.gaps.forced}
 
     # ------------------------------------------------------------ tick step
     def _new_response_id(self) -> int:
@@ -698,6 +767,7 @@ class StreamRuntime:
     def _start_talker(self):
         """The thinker produced the first word of a spoken reply."""
         self.talker_running = True
+        self.armed = self.unfinished = self.go = False    # this reply is the answer
         rid = self.public_response_id
         if rid is None:
             rid = self.public_response_id = self._new_response_id()
@@ -719,8 +789,9 @@ class StreamRuntime:
         else:
             while self.bridge_words:                 # words still waiting for a bridge step
                 self._bridge_step(t, self.bridge_user_buf[-BRIDGE_MACRO_TICKS:])
+        self.reply_pause = 0 if reason == 'loop' else REPLY_PAUSE_TICKS
         rid = self.talker_response_id
-        final = dedup_text(self.reply_tokens, self.tok) if self.reply_tokens else ''
+        final = self._reply_text() if self.reply_tokens else ''
         self.talker_running = False
         if self.public_response_id == rid:
             self.public_response_id = None
@@ -732,6 +803,34 @@ class StreamRuntime:
                 self.outstanding[rid] = {'text': final, 'reason': reason, 'tick': t}
         self._speak('finish', t)
         self.talker_response_id = None
+        if self.writer is not None:
+            with self.writer.lock:
+                if reason == 'loop':
+                    self.writer.cancel(final)
+                else:
+                    self.writer.finished()
+                self._ask_next()
+
+    def _reply_text(self):
+        """The reply so far, as shown and spoken."""
+        if self.writer is not None:          # real text with its own spaces
+            return clean(self.tok.decode(self.reply_tokens))
+        return dedup_text(self.reply_tokens, self.tok)
+
+    def _ask_next(self):
+        text, self.next_question = self.next_question, None
+        self.armed_tick = self.tick_index
+        if text:
+            self.writer.question(text)
+
+    def _cancel_writer(self):
+        """The answer is cut off. Remember only the part that was heard."""
+        if self.writer is None:
+            return
+        words = self._reply_text().split() if self.reply_tokens else []
+        unheard = math.ceil(self._ahead_s() / self.chunker.word_s)
+        self.writer.cancel(' '.join(words[:max(0, len(words) - unheard)]))
+        self.go = False
 
     def _next_audio_frames(self):
         """This tick's two 80 ms frames: microphone, and what Aiden's speaker plays."""
@@ -792,8 +891,11 @@ class StreamRuntime:
             # Otherwise it finishes the old sentence as a new reply.
             self.dropping = bool(self.dropping or self.talker_running or self.reply_tokens
                                  or self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)))
+            self._cancel_writer()
+            self.next_question = None
             self._cancel_synth()
             self.asr_queue.clear()
+            self.armed, self.reply_pause = False, 0  # Stop withdraws the question as well
             self.talker_running = False
             self.blank_speaking_run = 0
             self.yield_run = 0
@@ -802,6 +904,8 @@ class StreamRuntime:
             self.last_head_text = ''
             self.talker_response_id = None
             self.public_response_id = None
+            if self.dropping:
+                self._forget_reply()
             # Emit under the lock so a ticker cannot open a new response
             # before the controller receives the Stop acknowledgement.
             self.emit({'op': 'stop_ok', 'response_id': cancelled_rid, 'stop_id': stop_id})
@@ -823,7 +927,7 @@ class StreamRuntime:
         self.paced = False
         if tu >= SPECIAL_TOK_START:
             return tu
-        if self.loop_hold:
+        if self.loop_hold or not self._may_speak():
             return self._no_word(logits)
         if self._ahead_s() > self.max_ahead_s > 0:
             self.paced = True                            # the word comes later, not never
@@ -833,6 +937,79 @@ class StreamRuntime:
             return self._no_word(logits)
         self.turn_words.append(tu)
         return tu
+
+    def _base_word(self, logits, floor_pred, p_respond):
+        """AIDEN_ANSWER_BACKEND=base: the thinker decides when, the base model what.
+
+        The thinker's decision is its RESPOND floor, or a word of its own (it often starts
+        without a clear RESPOND). The word itself is not used. It gets the base model's word
+        as the one it has just said, so its memory matches what is heard.
+        """
+        self.paced = False
+        wants = (floor_pred == 1 or 0 < self.respond_thr <= p_respond
+                 or int(logits.argmax(-1).item()) < SPECIAL_TOK_START)
+        if self.armed and not self.go and not self.talker_running:
+            late = (self.tick_index - self.armed_tick) * self.tick_s >= self.answer_timeout_s > 0
+            if wants or late and not self.uact_hist[-1] and not self.asr_queue.pending_count:
+                self.go = True
+                self.starts['thinker' if wants else 'timeout'] += 1
+        if self.dropping or not (self.go or self.talker_running):
+            return self._no_word(logits)
+        if self._ahead_s() > self.max_ahead_s > 0:
+            self.paced = True
+            return self.blank_id
+        tu = self.writer.next_token()
+        if tu is None:
+            self.paced = self.writer.busy()              # not a pause, the next word is on its way
+            return self._no_word(logits)
+        if self.stop_loops and self._is_loop(tu):
+            self._end_loop()
+            return self._no_word(logits)
+        self.turn_words.append(tu)
+        return tu
+
+    def _may_speak(self):
+        """Is there a question to answer, or is an answer already under way?
+
+        The thinker also talks into silence ("It's funny how the same atmosphere ..." 0.6 s
+        after the start, with no sound at all), and its training lets most replies begin
+        before the last word of the question. AIDEN_WAIT_FOR_QUESTION=0 allows both again.
+        The training marks every pause inside an answer as its end (6 to 9 ticks in the
+        samples), so an answer may also go on shortly after it "ended".
+        """
+        if self.cut_short:
+            return False
+        return (not self.wait_for_question or self.armed or self.talker_running
+                or self.reply_pause > 0)
+
+    def _remember(self, ids):
+        """A question begins: keep a restore point of the memory for `_forget_reply`.
+
+        Not in the middle of a reply or after an interrupted one. Then the older point is
+        the right one, because the memory now contains an unfinished sentence.
+        """
+        if self.user_start_id in ids and not (self.talker_running or self.unfinished):
+            self.before_question = fork(self.past)
+
+    def _forget_reply(self):
+        """Stop in the middle of a reply: undo it in the thinker's memory as well.
+
+        Clearing the text, the chunker and the audio is not enough: the memory still ends in
+        an unfinished sentence, and the thinker completes that one first. Its rest came out
+        as the answer to the next question ("when droplets grow too heavy ..." to "What is
+        the capital city of France?"). So the memory goes back to the moment before the
+        question that this reply belongs to. The thinker forgets that one question.
+        """
+        if not self.stop_rewind:
+            return
+        if self.before_question is not None:
+            self.past = fork(self.before_question)
+        else:                            # nothing to go back to: wait for a proper new start
+            self.cut_short = True
+        self.unfinished = False
+        self.prev_u = self.prev_tu = self.silence_id
+        self.prev_tu_is_base = self.resp_running = False
+        self.prev_rc, self.prev_floor = int(SC.RESP_IDLE), 0
 
     def _no_word(self, logits):
         return self.blank_id if logits[self.blank_id] >= logits[self.silence_id] else self.silence_id
@@ -870,14 +1047,17 @@ class StreamRuntime:
         keep = max(0, len(self.reply_tokens) - (LOOP_TOKENS - 1))
         self.reply_tokens = self.reply_tokens[:keep]     # do not speak the repeated beginning
         if self.talker_running and not self.dropping:
-            self.chunker.update(dedup_text(self.reply_tokens, self.tok))
+            self.chunker.update(self._reply_text())
             self._finish_talker(self.tick_index - 1, reason='loop')
 
     def _new_input(self, ids):
-        """A new message or tool result: the thinker may speak again."""
+        """Discrete input read in this tick: words of the user, or of a tool result."""
         if ids:
             self.loop_hold = False
             self.turn_words.clear()
+        if self.user_end_id in ids or (self.tool_end_id in ids and not self.tool_tokens
+                                       and self.writer is None):
+            self.armed, self.armed_tick = True, self.tick_index
 
     def step_tick(self):
         if not self.ready:
@@ -912,6 +1092,7 @@ class StreamRuntime:
         pre_id_list = [i for _, i in pre_ids]
         self._unmute_for_new_message(pre_id_list)
         self._new_input(pre_id_list)
+        self.reply_pause = max(0, self.reply_pause - 1)
 
         # runtime state from predicted resp_ctrl / floor / previous token
         if self.prev_rc in (int(SC.RESP_START), int(SC.RESP_SPEAK)):
@@ -963,6 +1144,7 @@ class StreamRuntime:
             self_emb = self._token_emb([int(self.prev_u)])
             embs.append(self_emb.unsqueeze(0))
             x = torch.cat(embs, dim=1) if len(embs) > 1 else embs[0]
+            self._remember(pre_id_list)
             out = self.model.model(inputs_embeds=x, past_key_values=self.past,
                                    use_cache=True)
             self.past = out.past_key_values
@@ -976,7 +1158,13 @@ class StreamRuntime:
             rc = int(self.heads['resp_ctrl'](h).argmax(-1).item()) if 'resp_ctrl' in self.heads else int(SC.RESP_IDLE)
             tok_logits = S21.combined_logits(
                 h_self + self.fusion.slot_emb[0].unsqueeze(0), self.model, self.fusion)
-            tu = self._pick_token(tok_logits[0])
+            if self.cut_short and self.armed and (
+                    floor_pred == 1 or 0 < self.respond_thr <= float(floor_probs_t[1])):
+                self.cut_short = self.dropping = False
+            if self.writer is not None:
+                tu = self._base_word(tok_logits[0], floor_pred, float(floor_probs_t[1]))
+            else:
+                tu = self._pick_token(tok_logits[0])
             floor_probs = [float(x) for x in floor_probs_t.detach().cpu().tolist()]
         self.lat_sum += time.perf_counter() - t_thk
         self.lat_n += 1
@@ -991,7 +1179,8 @@ class StreamRuntime:
         # after <tool_response> or <|user_end|> the calibrated onset sits near
         # 0.30-0.36 while silence sits at 0.00-0.02.
         if floor_pred == 0 and uact == 0 and self.prev_floor == 0 \
-                and self.respond_thr > 0 and floor_probs[1] >= self.respond_thr:
+                and self.respond_thr > 0 and floor_probs[1] >= self.respond_thr \
+                and self._may_speak():
             floor_pred = 1
         if floor_pred == 3 and barge == 0:
             floor_pred = 0
@@ -1001,11 +1190,16 @@ class StreamRuntime:
         else:
             self.yield_run = 0
         if self.yield_run >= 2 and not self.dropping:
-            self.dropping = True
+            self.dropping, self.go = True, False
+            if self.talker_running:          # otherwise a draft may already belong to the new question
+                self._cancel_writer()
             self.talker_running = False
+            self.reply_pause, self.unfinished = 0, True
             self.blank_speaking_run = 0
             cancelled_rid = (self.talker_response_id or self.public_response_id
                              or getattr(self, 'last_response_id', None))
+            if self.writer is not None and self.next_question:
+                self._ask_next()
             self._cancel_synth()
             self.reply_tokens = []
             self.silent_run = 0
@@ -1034,7 +1228,7 @@ class StreamRuntime:
                 rid = self.public_response_id
                 self.reply_tokens.append(tu)
                 self.silent_run = 0
-                txt = dedup_text(self.reply_tokens, self.tok)
+                txt = self._reply_text()
                 self.last_head_text = txt
                 if txt:
                     self._emit_response(rid, {'op': 'stream_text', 'text': txt, 'tick': t,
@@ -1077,6 +1271,9 @@ class StreamRuntime:
             self.talker_idle += 1
         if not self.talker_running and is_text_tok and not self.dropping:
             self._start_talker()
+        elif self.talker_running and self.writer is not None:
+            if not is_text_tok and not self.writer.busy():
+                self._finish_talker(t)
         elif self.talker_running and (
                 self.blank_speaking_run >= BLANK_TIMEOUT
                 or (rc == int(SC.RESP_END) and self.blank_speaking_run >= 4)):
@@ -1085,7 +1282,7 @@ class StreamRuntime:
         t_br = time.perf_counter()
         if self.talker_running and not self.dropping:
             if self.speech_backend == 'qwen3tts':
-                self.chunker.update(dedup_text(self.reply_tokens, self.tok), waiting=self.paced)
+                self.chunker.update(self._reply_text(), waiting=self.paced)
                 self._speak_text(t)
             else:
                 # The 2B bridge was trained on 160 ms steps: two 80 ms thinker ticks each.
@@ -1124,9 +1321,13 @@ class StreamRuntime:
                 print(f'[stream] SLOW tick {t} {dt:.0f}ms', file=sys.stderr, flush=True)
 
     def _tick_percentiles(self):
-        if not self.stats:
+        return self._percentiles(self.stats)
+
+    @staticmethod
+    def _percentiles(seconds):
+        if not len(seconds):
             return 0.0, 0.0
-        x = np.asarray(self.stats) * 1000
+        x = np.asarray(list(seconds)) * 1000
         return float(np.percentile(x, 50)), float(np.percentile(x, 95))
 
     @torch.no_grad()
@@ -1298,11 +1499,39 @@ class StreamRuntime:
                     self.step_tick()
             except Exception:
                 traceback.print_exc(file=sys.stderr)
+            if self.stats and (self.talker_running or (self.writer is not None and self.writer.has_work())):
+                self.answering.append((self.stats[-1], time.monotonic() - next_t))
+            if self.verbose and self.tick_index % 100 == 0:
+                print('[stream] answers', json.dumps({
+                    'backend': self.answer_backend, **self._answer_speed(), 'starts': self.starts,
+                    'base': self._writer_state()}), file=sys.stderr, flush=True)
             next_t += max(0.0, self.tick_s)
             if time.monotonic() > next_t:
                 self.late_ticks += 1
             if time.monotonic() - next_t > 1.0:
                 next_t = time.monotonic() + max(0.0, self.tick_s)
+            self.gaps.next_tick_at = next_t
+
+    def run_writer(self):
+        """Base backend: works only in the free time between two ticks, in pieces of one layer.
+
+        A word may thus take two or three ticks, which is about the pace of speech. Only when
+        no gap came for 4 ticks does it run without one; `forced` in the log counts that.
+        """
+        gaps = self.writer.gaps = self.gaps
+        while not self.stop_flag.is_set():
+            draft = self.writer.draft
+            if not self.writer.has_work() or draft is not None and len(draft.out) >= BASE_RESERVE:
+                time.sleep(0.004)
+                continue
+            gaps.enter()
+            try:
+                self.writer.step()
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                self.writer.cancel()
+            finally:
+                gaps.leave()
 
 
 def main():
@@ -1399,6 +1628,8 @@ def main():
 
     if not args.no_ticker:
         threading.Thread(target=rt.run_ticker, daemon=True).start()
+    if rt.writer is not None:
+        threading.Thread(target=rt.run_writer, daemon=True).start()
 
     for line in sys.stdin:
         line = line.strip()
@@ -1437,7 +1668,11 @@ def main():
             text = str(msg.get('text', '')).strip()
             if text:
                 rt.queue_words(text.split(), rev=msg.get('rev'))
+                rt.ask_writer(text)
                 rt.emit({'op': 'user_text', 'text': text})
+        elif op == 'tool_pending':
+            if rt.writer is not None:
+                rt.writer.tool_pending(msg.get('name'))
         elif op == 'tool_result':
             rt.queue_tool_result(msg.get('tool') or {})
         elif op == 'route':

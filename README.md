@@ -91,6 +91,7 @@ free-running text plus WER / floor / response-boundary metrics and writes
 - `AIDEN_WORKER_MODEL=$ROOT/models/qwen3.5-2b`
 - `AIDEN_WORKER_TOK_TABLE=$ROOT/checkpoints/talker/qwen_tok_full_2048.pt`
 - `AIDEN_SPEECH_BACKEND=qwen3tts` with `AIDEN_TTS_MODEL=$ROOT/models/qwen3-tts-0.6b`
+- `AIDEN_ANSWER_BACKEND=thinker`; `base` lets the same model without its LoRA write the answers (see `CHANGES.md`)
 - `--stream-worker stream_worker_2b.py --stream-tick-s 0.08`
   (LoRA 24 / r=64 / alpha=128 read from the checkpoint)
 

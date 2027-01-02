@@ -3,17 +3,24 @@
     python -m unittest test_realtime_fixes -v
 """
 import base64
+import re
 import threading
 import time
 import unittest
 from collections import deque
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
 
+import answer_check as AC
+import base_answer as BA
 import speech_worker as W
 import stream_worker_2b as SW
-from rt_sync import FairLock
+import rt_sync
+from base_answer import BaseAnswer
+from rt_sync import FairLock, Gaps
 from speech_client import TextChunker
 
 PAST_BASE = SW.SPECIAL_TOK_START
@@ -38,6 +45,22 @@ class FakeTok:
         return ''.join(self.words.get(int(i), '?') for i in ids)
 
 
+class Memory:
+    """Shaped like a transformers cache. `heard` is what the thinker remembers, in order."""
+    class Layer:
+        def __init__(self, heard):
+            self.state = {0: torch.tensor([len(heard)])}
+            self.heard = heard
+
+    def __init__(self, heard=()):
+        self.layers = [self.Layer(list(heard))]
+
+    def add(self, item):
+        layer = self.layers[0]
+        layer.heard = layer.heard + [item]             # a new object, like torch.cat
+        layer.state[0].add_(1)                         # in place, like the recurrent state
+
+
 def runtime(backend='qwen3tts'):
     rt = SW.StreamRuntime.__new__(SW.StreamRuntime)
     rt.gpu_lock, rt.sp_lock = FairLock(), threading.RLock()
@@ -52,7 +75,11 @@ def runtime(backend='qwen3tts'):
     rt.tok, rt.chunker, rt.bridge, rt.blank_id = FakeTok(), TextChunker(), None, SW.TOK_TEXT_BLANK
     rt.silence_id, rt.prev_u, rt.no_adjacent_repeats = SW.TOK_SILENCE, SW.TOK_TEXT_BLANK, True
     rt.max_ahead_s, rt.stop_loops, rt.turn_words = 2.5, True, []
-    rt.loop_hold = rt.paced = False
+    rt.stop_rewind, rt.cut_short, rt.unfinished, rt.before_question = True, False, False, None
+    rt.past, rt.user_start_id = Memory(), 76
+    rt.loop_hold = rt.paced = rt.armed = rt.wait_for_question = False
+    rt.user_end_id, rt.tool_end_id, rt.tool_tokens, rt.reply_pause = 77, 78, deque(), 0
+    rt.writer, rt.go, rt.next_question, rt.armed_tick = None, False, None, 0
     rt.silence_user_codes = np.zeros(8, np.int16)
     rt.events = []
     rt.emit = rt.events.append
@@ -304,6 +331,79 @@ class StopTest(unittest.TestCase):
         self.assertFalse(rt.dropping)
 
 
+class StopLeakTest(unittest.TestCase):
+    """Seen with the real thinker: stopped after "Rain forms when", then asked for the
+    capital of France, Aiden answered "when droplets grow too heavy to stay suspended".
+    This stand-in does the same: it first completes the sentence its memory ends with."""
+    RAIN, FRANCE = [10, 11, 12, 13, 14, 15], [30, 31, 32]
+
+    def tick(self, rt, *ids):
+        rt._unmute_for_new_message(list(ids))
+        rt._new_input(list(ids))
+        rt._remember(list(ids))
+        for i in ids:
+            rt.past.add(('user', i))
+        memory = rt.past.layers[0].heard
+        said = [w for who, w in memory if who == 'aiden']
+        asked = [w for who, w in memory if who == 'user' and w in (1, 2)]
+        script = self.RAIN if 1 in asked and len(said) < len(self.RAIN) else self.FRANCE if 2 in asked else []
+        done = len(said) if script is self.RAIN else len([w for w in said if w in self.FRANCE])
+        tu = rt._pick_token(likes(script[done]) if done < len(script) else likes(SW.TOK_SILENCE))
+        rt.past.add(('aiden', tu) if tu < PAST_BASE else ('blank', 0))
+        if tu < PAST_BASE and not rt.dropping:
+            rt.reply_tokens.append(tu)
+            if not rt.talker_running:
+                rt._start_talker()
+            self.heard.append(tu)
+
+    def conversation(self, **settings):
+        rt, self.heard = runtime(), []
+        rt.wait_for_question, rt.max_ahead_s, rt.asr_queue = True, 0.0, deque()
+        for k, v in settings.items():
+            setattr(rt, k, v)
+        self.tick(rt, 76, 1, 77)
+        self.tick(rt)
+        self.tick(rt)
+        self.assertEqual(self.heard, self.RAIN[:3])
+        rt.prev_rc = int(SW.SC.RESP_SPEAK)
+        rt.stop_reply()
+        self.heard = []
+        self.tick(rt, 76, 2, 77)
+        for _ in range(8):
+            self.tick(rt)
+        return rt, self.heard
+
+    def test_the_stopped_sentence_does_not_come_back(self):
+        self.assertEqual(self.conversation()[1], self.FRANCE)
+
+    def test_this_test_detects_the_old_behaviour(self):
+        self.assertEqual(self.conversation(stop_rewind=False)[1][:3], self.RAIN[3:])
+
+    def test_everything_a_stop_must_clear(self):
+        rt = runtime()
+        rt.asr_queue, rt.wait_for_question = deque([5]), True
+        rt._new_input([77])
+        rt._start_talker()
+        rt.reply_tokens, rt.reply_s_pending = [1, 2], 3.0
+        rt.agent_fb_q.append(np.zeros(SW.FRAME))
+        rt.stop_reply()
+        self.assertFalse(rt.reply_tokens or rt.asr_queue or rt.agent_fb_q or rt.talker_running
+                         or rt.armed or rt.reply_pause or rt.reply_s_pending or rt.outstanding)
+        self.assertEqual(rt.speech.sent[-1]['gen'], rt.synth_gen)
+        audio(rt, 1, np.ones(SW.FRAME * 2), gen=rt.synth_gen - 1)        # late audio of the old reply
+        self.assertFalse(rt.agent_fb_q)
+
+    def test_restore_point_is_not_taken_inside_a_reply(self):
+        rt = runtime()
+        rt._remember([76])
+        point = rt.before_question
+        rt.talker_running = True
+        rt._remember([76])
+        rt.talker_running, rt.unfinished = False, True
+        rt._remember([76])
+        self.assertIs(rt.before_question, point)
+
+
 class TokenChoiceTest(unittest.TestCase):
     def pick(self, prev, block=True):
         rt = runtime()
@@ -323,6 +423,92 @@ def likes(token):
     logits = torch.zeros(SW.TOK_SILENCE + 1)
     logits[token], logits[SW.TOK_TEXT_BLANK] = 5.0, 3.0
     return logits
+
+
+class QuestionGateTest(unittest.TestCase):
+    """Nothing is said unless something was asked, and not before it has been read."""
+    def setUp(self):
+        self.rt = runtime()
+        self.rt.wait_for_question = True
+
+    def says(self):
+        return self.rt._pick_token(likes(7)) == 7
+
+    def test_silent_without_a_question(self):
+        self.assertFalse(any(self.says() for _ in range(125)))
+
+    def test_opens_at_the_end_of_the_question_and_not_before(self):
+        for ids in ([76, 1, 2], [3, 4], [5]):
+            self.rt._new_input(ids)
+            self.assertFalse(self.says())
+        self.rt._new_input([6, 77])
+        self.assertTrue(self.says())
+
+    def test_one_question_allows_one_reply(self):
+        self.rt._new_input([77])
+        self.rt._start_talker()
+        self.assertTrue(self.says())
+        self.rt._finish_talker(9)
+        self.assertTrue(self.says())                       # a pause between two sentences
+        self.rt.reply_pause = 0
+        self.assertFalse(self.says())
+
+    def test_a_question_during_a_reply_is_answered_next(self):
+        self.rt._new_input([77])
+        self.rt._start_talker()
+        self.rt._new_input([5, 77])
+        self.rt._finish_talker(9)
+        self.assertTrue(self.says())
+
+    def test_a_tool_result_opens_it_once_read_completely(self):
+        self.rt.tool_tokens.extend([78])
+        self.rt._new_input([5, 6])
+        self.assertFalse(self.says())
+        self.rt.tool_tokens.clear()
+        self.rt._new_input([78])
+        self.assertTrue(self.says())
+
+    def test_stop_withdraws_the_question(self):
+        self.rt.asr_queue = deque()
+        self.rt._new_input([77])
+        self.rt.stop_reply()
+        self.assertFalse(self.says())
+
+    def test_off_switch(self):
+        self.rt.wait_for_question = False
+        self.assertTrue(self.says())
+
+
+class AnswerCheckTest(unittest.TestCase):
+    """Replies from the GPU run of 2 January 2027 that the old tests let through."""
+    def fails(self, name, text, **kw):
+        _, topic, nums = AC.QUESTIONS[name]
+        return AC.problems(text, topic, nums, **kw)
+
+    def test_bad_answers_of_the_gpu_run_fail(self):
+        early = self.fails('trains', "It's funny how the same atmosphere can change completely", started_s=-3.4)
+        self.assertEqual(len(early), 2, early)                       # too early and off topic
+        self.assertTrue(self.fails('trains', 'Trains run on rails.', started_s=-0.1))
+        self.assertTrue(self.fails('moon', 'The effect is strongest when the air is and'))
+        self.assertTrue(self.fails('rainy days', 'is the ocean The ocean covers about seventy percent of planet'))
+        web = self.fails('eiffel tower', 'of Paris is the / The The most 0 feet from the to 9848 the the')
+        self.assertGreaterEqual(len(web), 4, web)
+
+    def test_speech_without_a_question_fails(self):
+        self.assertTrue(AC.problems("It's funny how the same", asked=False))
+        self.assertFalse(AC.problems('', asked=False))
+
+    def test_wrong_number_or_no_answer_fails(self):
+        self.assertTrue(self.fails('eiffel tower', 'The Eiffel Tower is 9848 feet tall.'))
+        self.assertTrue(self.fails('moon', ''))
+
+    def test_good_answers_pass(self):
+        good = {'trains': 'Trains move freight far more efficiently than trucks per tonne-kilometre',
+                'moon': 'The moon is slowly moving away from the Earth, about 3.8 centimetres each year.',
+                'rainy days': 'I really enjoy rainy days because they bring a cozy atmosphere.',
+                'eiffel tower': 'The Eiffel Tower is 1,083 feet tall, which is 330 metres.'}
+        for name, text in good.items():
+            self.assertEqual(self.fails(name, text, started_s=0.4), [], name)
 
 
 class PacingTest(unittest.TestCase):
@@ -410,6 +596,376 @@ class LoopTest(unittest.TestCase):
     def test_off_switch(self):
         once = list(range(10, 30))
         self.assertEqual(self.write(once * 3, stop_loops=False)[1], once * 3)
+
+
+class FakeWriterModel:
+    """Writes `script[question]`, one character per token, and records what it was given."""
+    class Out:
+        def __init__(self, cache):
+            self.last_hidden_state, self.past_key_values = self, cache
+
+        def __getitem__(self, _key):
+            return self.past_key_values
+
+    def __init__(self, script):
+        self.script, self.model, self.calls = script, self, 0
+
+    def embed_tokens(self, x):
+        return x
+
+    def __call__(self, inputs_embeds, past_key_values=None, use_cache=True):
+        self.calls += 1
+        cache = past_key_values if past_key_values is not None else Memory()
+        for i in inputs_embeds[0].tolist():
+            cache.add(i)
+        return self.Out(cache)
+
+    def lm_head(self, cache):
+        seen = CharTok().decode(cache.layers[0].heard)
+        prompt, _, written = seen.rpartition('</think>\n\n')
+        key = max((k for k in self.script if k in prompt), key=prompt.rfind, default=None)
+        answer, at = CharTok()(self.script.get(key, ''))['input_ids'], len(CharTok()(written)['input_ids'])
+        nxt = answer[at] if at < len(answer) else CharTok.END
+        return torch.nn.functional.one_hot(torch.tensor([[nxt]]), 70000)
+
+
+class CharTok:
+    """One token per character; the markers are single tokens, as in the real tokenizer."""
+    END, CALL = 60001, 60002
+    marks = {'<|im_end|>': END, '<tool_call>': CALL}
+
+    def convert_tokens_to_ids(self, mark):
+        return self.marks[mark]
+
+    def __call__(self, text, **_k):
+        for mark, i in self.marks.items():
+            text = text.replace(mark, chr(i))
+        return {'input_ids': [ord(c) for c in text]}
+
+    def decode(self, ids, **_k):
+        text = ''.join(chr(int(i)) for i in ids)
+        for mark, i in self.marks.items():
+            text = text.replace(chr(i), mark)
+        return text
+
+
+class BaseAnswerTest(unittest.TestCase):
+    """AIDEN_ANSWER_BACKEND=base, with a scripted model in place of Qwen."""
+    WEB = {'status': 'ok', 'answer': 'The Eiffel Tower is 330 metres tall.',
+           'results': [{'title': 'Official site', 'url': 'https://x.fr', 'excerpt': 'Height 330 m, built in 1889.'}]}
+
+    def setUp(self):
+        self.script = {'trains': 'Trains save fuel. They carry a lot.', 'moon': 'The Moon pulls on the sea.',
+                       '<tool_response>': 'It is 330 metres tall.'}
+        self.make()
+
+    def make(self):
+        self.rt = rt = runtime()
+        rt.tok, rt.events = CharTok(), []
+        rt.emit = rt.events.append
+        self.model, self.lora = FakeWriterModel(self.script), [True]
+        rt.writer = BaseAnswer(self.model, rt.tok, self.lora, [ord('P')], rt.emit, device='cpu')
+        rt.writer.prepare()
+        rt.wait_for_question, rt.respond_thr, rt.answer_timeout_s, rt.tick_s = True, 0.28, 1.5, 0.08
+        rt.starts, rt.uact_hist, rt.asr_queue = {'thinker': 0, 'timeout': 0}, [0], SimpleNamespace(
+            pending_count=0, clear=lambda: None)
+        rt.max_ahead_s = 0                       # the voice is not simulated here
+
+    def write(self):
+        for _ in range(400):
+            if not self.rt.writer.has_work() or self.rt.writer.waiting_tool:
+                return
+            self.rt.writer.step()
+
+    def tick(self, respond=False, own_word=None):
+        """The text and voice part of one step; returns the word token or None."""
+        rt = self.rt
+        rt.tick_index += 1
+        logits = torch.zeros(SW.TOK_SILENCE + 1)
+        logits[SW.TOK_TEXT_BLANK] = 1
+        if own_word is not None:
+            logits[own_word] = 2
+        tu = rt._base_word(logits, 1 if respond else 0, 0.0)
+        word = tu < PAST_BASE
+        if word:
+            rt.reply_tokens.append(tu)
+            if not rt.talker_running:
+                rt._start_talker()
+        elif rt.talker_running and not rt.writer.busy():
+            rt._finish_talker(rt.tick_index)
+        return tu if word else None
+
+    def ask(self, text):
+        self.rt.ask_writer(text)
+        self.rt._new_input([self.rt.user_end_id])
+
+    def reply(self, **kw):
+        out = ''
+        for i in range(200):
+            self.write()
+            tu = self.tick(**kw)
+            out += chr(tu) if tu is not None else ''
+            if out and tu is None and not self.rt.talker_running:
+                break
+        return out
+
+    def test_the_base_model_answers_and_the_thinkers_own_words_are_not_used(self):
+        self.ask('trains')
+        self.assertEqual(self.reply(own_word=ord('Z')), self.script['trains'])
+        self.assertTrue(self.lora[0], 'the LoRA must be on again for the thinker')
+        self.assertEqual(self.rt.starts, {'thinker': 1, 'timeout': 0})
+
+    def test_silent_until_the_question_is_complete_and_the_thinker_agrees(self):
+        for _ in range(30):
+            self.assertIsNone(self.tick(respond=True))
+        self.rt.ask_writer('trains')
+        self.write()
+        self.assertIsNone(self.tick(respond=True), 'the thinker has not read the question yet')
+        self.rt._new_input([self.rt.user_end_id])
+        self.assertIsNone(self.tick(respond=False))
+        self.assertIsNotNone(self.tick(respond=True))
+
+    def test_answers_after_the_timeout_if_the_thinker_never_agrees(self):
+        self.ask('trains')
+        self.write()
+        waited = 0
+        while self.tick() is None:
+            waited += 1
+        self.assertEqual(waited, 18)             # 1.5 s
+        self.assertEqual(self.rt.starts, {'thinker': 0, 'timeout': 1})
+        self.make()
+        self.rt.answer_timeout_s = 0
+        self.ask('trains')
+        self.write()
+        self.assertTrue(all(self.tick() is None for _ in range(100)))
+
+    def test_one_question_gets_one_answer_and_the_next_one_keeps_the_conversation(self):
+        self.ask('trains')
+        self.reply(respond=True)
+        self.assertTrue(all(self.tick(respond=True) is None for _ in range(30)))
+        before = self.model.calls
+        self.ask('moon')
+        self.assertEqual(self.reply(respond=True), self.script['moon'])
+        prompt = self.rt.tok.decode(self.rt.writer.points[-1][0])
+        self.assertIn(self.script['trains'], prompt)
+        self.assertEqual(self.model.calls - before, 1 + len(self.script['moon']), 'only the new turn is read')
+
+    def test_stop_cancels_between_two_tokens_and_nothing_leaks(self):
+        self.ask('trains')
+        for _ in range(8):                       # still writing
+            self.rt.writer.step()
+            self.tick(respond=True)
+        self.assertTrue(self.rt.writer.has_work() and self.rt.talker_running)
+        self.rt.stop_reply(1)
+        calls = self.model.calls
+        self.assertFalse(self.rt.writer.has_work())
+        self.rt.writer.step()
+        self.assertEqual(self.model.calls, calls, 'no model work after Stop')
+        self.assertTrue(all(self.tick(respond=True) is None for _ in range(30)))
+        self.rt.dropping = False                 # a complete new message does this
+        self.ask('moon')
+        self.assertEqual(self.reply(respond=True), self.script['moon'])
+        self.assertIn('[interrupted by user]', self.rt.writer.messages[1]['text'])
+
+    def test_a_token_computed_while_stop_arrives_is_dropped(self):
+        self.ask('trains')
+        for _ in range(3):
+            self.rt.writer.step()
+        inner = self.rt.writer._forward
+
+        def late(ids, cache):
+            result = inner(ids, cache)
+            self.rt.writer.cancel()
+            return result
+        self.rt.writer._forward = late
+        self.rt.writer.step()
+        self.assertIsNone(self.rt.writer.next_token())
+        self.assertFalse(self.rt.writer.busy())
+
+    def test_a_question_during_an_answer_waits_for_its_end(self):
+        self.ask('trains')
+        self.write()
+        self.tick(respond=True)
+        self.ask('moon')
+        self.assertEqual(self.reply(), self.script['trains'][1:])
+        self.assertEqual(self.reply(respond=True), self.script['moon'])
+
+    def search(self, result=None):
+        self.ask('How tall is the Eiffel Tower')
+        self.rt.writer.tool_pending('web_search')
+        for _ in range(40):
+            self.write()
+            self.assertIsNone(self.tick(respond=True), 'no word before the result')
+        self.rt.writer.tool_result('web_search', {'query': 'eiffel tower'}, result or self.WEB)
+        return self.reply(respond=True)
+
+    def test_web_answer_waits_for_the_result_and_gets_all_of_it(self):
+        self.assertEqual(self.search(), self.script['<tool_response>'])
+        given = self.rt.writer.messages[2]['text']
+        for part in ('330 metres', 'Official site', 'Height 330 m, built in 1889.', '| fresh]'):
+            self.assertIn(part, given)
+
+    def test_wrong_number_is_written_again_then_replaced_by_the_search_answer(self):
+        self.script['<tool_response>'] = 'It is 12345 metres tall.'
+        self.script['<harness>'] = 'It is 330 metres tall.'
+        self.assertEqual(self.search(), 'It is 330 metres tall.')
+        self.assertEqual(self.rt.writer.stats['guard_retries'], 1)
+        self.script['<harness>'] = 'It is 777 metres tall.'
+        self.make()
+        self.assertEqual(self.search(), self.WEB['answer'])
+        self.assertEqual(self.rt.writer.stats['guard_fallbacks'], 1)
+
+    def test_facts_are_spoken_soon_but_never_before_they_are_checked(self):
+        self.script['<tool_response>'] = 'The tower in Paris is 330 metres tall and it has 99999 steps today.'
+        self.ask('How tall is the Eiffel Tower')
+        self.rt.writer.tool_pending('web_search')
+        self.rt.writer.tool_result('web_search', {'query': 'eiffel tower'}, self.WEB)
+        w, out, first = self.rt.writer, '', None
+        while w.has_work():
+            w.step()
+            while (t := w.next_token()) is not None:
+                first = first or len(w.draft.tokens)
+                out += chr(t)
+        while (t := w.next_token()) is not None:
+            out += chr(t)
+        self.assertLess(first, 25, 'the first words must not wait for the whole sentence')
+        self.assertNotIn('99999', out)
+        self.assertEqual(out, 'The tower in Paris is 330 metres tall' + BA.UNSURE)
+
+    def test_refusal_although_the_result_is_there_is_replaced(self):
+        self.script['<tool_response>'] = self.script['<harness>'] = 'I cannot access live data.'
+        self.assertEqual(self.search(), self.WEB['answer'])
+
+    def test_old_results_are_marked_as_not_current(self):
+        self.search()
+        w = self.rt.writer
+        old = re.sub(r'fetched [\d-]+', 'fetched 2001-01-01', w.messages[2]['envelope'])
+        w.messages[2] = dict(w.messages[2], envelope=old)
+        w.question('moon')
+        self.assertIn('| STALE]', w.messages[2]['text'])
+        self.assertIn('not current', w.messages[2]['text'])
+
+    def test_a_tool_call_is_sent_not_spoken(self):
+        self.script['umbrella'] = ('<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n'
+                                  '<parameter=date>\ntoday\n</parameter>\n</function>\n</tool_call>')
+        self.script['<tool_response>'] = 'It is 15 degrees.'
+        self.ask('umbrella')
+        for _ in range(200):
+            self.write()
+            self.assertIsNone(self.tick(respond=True))
+        calls = [e for e in self.rt.events if e['op'] == 'stream_tool']
+        self.assertEqual(calls, [{'op': 'stream_tool', 'name': 'get_weather',
+                                  'args': {'city': 'Paris', 'date': 'today'}}])
+        self.rt.writer.tool_result('get_weather', calls[0]['args'], {'status': 'ok', 'temperature_c': 15})
+        self.assertEqual(self.reply(), 'It is 15 degrees.')
+
+    def test_no_result_is_admitted(self):
+        self.ask('How tall')
+        self.rt.writer.tool_pending('web_search')
+        self.rt.writer.waiting_tool = ('web_search', time.monotonic() - 60)
+        self.rt.writer.step()
+        self.assertEqual(self.reply(respond=True), BA.harness.FALLBACK)
+        self.rt.writer.tool_result('web_search', {}, self.WEB)     # too late: not spoken
+        self.assertTrue(all(self.tick(respond=True) is None for _ in range(30)))
+
+    def test_text_is_cleaned_and_grows_only_at_its_end(self):
+        full, seen = '**Trains** use\n\n- less fuel: 50% of it.', ''
+        for n in range(len(full) + 1):
+            now = BA.clean(full[:n])
+            self.assertTrue(now.startswith(seen), (seen, now))
+            seen = now
+        self.assertEqual(seen, 'Trains use - less fuel: 50% of it.')
+
+
+class GapsTest(unittest.TestCase):
+    """The base model may use the GPU only between two ticks."""
+    def setUp(self):
+        self.clock = mock.patch.object(rt_sync.time, 'monotonic', time.perf_counter)   # Windows: 16 ms steps
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def run_both(self, word_ms, seconds=2.0, layers=24, tick_ms=55):
+        lock, late, words, stop = FairLock(), [], [0], threading.Event()
+        gaps = Gaps(lock, 0.08)
+        gaps.stopped = stop.is_set
+
+        def busy(ms):
+            end = time.perf_counter() + ms / 1000
+            while time.perf_counter() < end:
+                time.sleep(0)
+
+        def writer():
+            while not stop.is_set():
+                gaps.enter()
+                for _ in range(layers):
+                    busy(word_ms / layers)
+                    gaps.between()
+                words[0] += 1
+                gaps.leave()
+        t = threading.Thread(target=writer)
+        t.start()
+        due = time.perf_counter()
+        for _ in range(int(seconds / 0.08)):
+            time.sleep(max(0.0, due - time.perf_counter()))
+            with lock:
+                time.sleep(tick_ms / 1000)
+            late.append((time.perf_counter() - due) * 1000)
+            due += 0.08
+            gaps.next_tick_at = due
+        stop.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        return sorted(late), words[0], gaps
+
+    def test_a_word_longer_than_the_gap_does_not_delay_the_ticks(self):
+        late, words, _ = self.run_both(word_ms=45)          # the gap is 25 ms
+        self.assertLess(late[int(len(late) * 0.9)], 80)
+        self.assertGreaterEqual(words, 5)
+
+    def test_without_any_gap_it_still_moves_and_counts_it(self):
+        _, words, gaps = self.run_both(word_ms=20, tick_ms=79)
+        self.assertGreater(gaps.forced, 0)
+        self.assertGreaterEqual(words, 1)
+
+    def test_the_tickers_own_layers_are_not_paused(self):
+        gaps = Gaps(FairLock(), 0.08)
+        self.assertFalse(gaps.between(pause=lambda: self.fail('paused')))
+
+    def test_stop_in_the_middle_of_a_word(self):
+        """The rest of the word is not computed, the lock is free and the LoRA on for the thinker."""
+        lock, lora, seen = FairLock(), [True], []
+        model = FakeWriterModel({'trains': 'Trains save fuel.'})
+        writer = BaseAnswer(model, CharTok(), lora, [ord('P')], seen.append, device='cpu')
+        writer.prepare()
+        writer.question('trains')
+        gaps = writer.gaps = Gaps(lock, 0.08)
+        layers = []
+
+        def forward(inputs_embeds, past_key_values=None, use_cache=True):
+            for n in range(24):
+                if n == 5:
+                    gaps.until = 0.0                          # the next tick is due
+                    gaps.next_tick_at = 0.0
+                writer._between()
+                layers.append((n, lora[0]))
+        model.__class__ = type('Layered', (FakeWriterModel,), {'__call__': lambda _s, **kw: forward(**kw)})
+        gaps.next_tick_at = time.perf_counter() + 1
+        enter = gaps.enter
+
+        def tick_with_stop():
+            seen.append(('thinker may run', lora[0], lock._owner))
+            writer.cancel()
+            gaps.next_tick_at = time.perf_counter() + 1
+            enter()
+        gaps.enter()
+        gaps.enter = tick_with_stop
+        writer.step()
+        gaps.leave()
+        self.assertEqual(seen, [('thinker may run', True, None)])
+        self.assertEqual(layers, [(n, False) for n in range(5)])
+        self.assertTrue(lora[0])
+        self.assertIsNone(lock._owner)
+        self.assertFalse(writer.busy())
 
 
 class TextTest(unittest.TestCase):

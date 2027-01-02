@@ -236,5 +236,66 @@ class StreamEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(NS.relative_date_from_text('What is the weather in Berlin?'))
 
 
+class BaseBackendRoutingTests(unittest.IsolatedAsyncioTestCase):
+    """AIDEN_ANSWER_BACKEND=base: what the server tells the worker about tools."""
+    WEB = {'status': 'ok', 'query': 'eiffel tower height', 'answer': 'It is 330 metres tall. ' * 9,
+           'results': [{'title': f'Site {i}', 'url': f'https://{i}.fr', 'excerpt': 'e' * 400} for i in range(3)]}
+
+    def conn(self, answers):
+        c = NS.NativeConnection.__new__(NS.NativeConnection)
+        c.closed, c.epoch, c.turn_seq, c.turn_tool_done, c.last_tool_at = False, 1, 1, False, 0.0
+        c.flat_history, c.topic_subject, c.topic_aspect = [{'role': 'user', 'content': 'weather in Paris today'}], None, None
+        c.pending_stop_ids, c.stale_events_ignored = set(), 0
+        c.worker, c.routed, c.tasks = [], [], []
+
+        async def send(kind, **payload):
+            pass
+
+        async def route(text):
+            c.routed.append(text)
+            return {}
+
+        async def search(_q):
+            return self.WEB
+        c.send, c.spawn = send, c.tasks.append
+        c.demo = SimpleNamespace(web_search=search, stream=SimpleNamespace(
+            info={'answers': answers, 'native_tools': False}, send=c.worker.append, route=route))
+        return c
+
+    async def test_search_is_announced_and_the_whole_result_sent(self):
+        c = self.conn('base')
+        await c._route_and_run('Search the web for the height of the Eiffel Tower', 1, 1)
+        self.assertEqual([m['op'] for m in c.worker], ['tool_pending', 'tool_result'])
+        tool = c.worker[1]['tool']
+        self.assertEqual(tool['full'], self.WEB)
+        self.assertLess(len(tool['envelope']), 220, 'the thinker reads 2 tokens per step')
+        self.assertEqual(c.routed, [])
+
+    async def test_no_second_router_for_the_base_model_but_still_for_the_thinker(self):
+        for answers, routed in (('base', []), ('thinker', ['How are you?'])):
+            c = self.conn(answers)
+            await c._route_and_run('How are you?', 1, 1)
+            self.assertEqual((c.routed, c.worker), (routed, []))
+
+    async def test_thinker_backend_gets_the_same_message_as_before(self):
+        c = self.conn('thinker')
+        await c._route_and_run('Search the web for the height of the Eiffel Tower', 1, 1)
+        self.assertEqual([m['op'] for m in c.worker], ['tool_result'])
+        self.assertEqual(set(c.worker[0]['tool']), {'name', 'args', 'result', 'envelope'})
+
+    async def test_tool_call_of_the_base_model(self):
+        c = self.conn('base')
+        await c.on_lane({'op': 'stream_tool', 'name': 'get_weather', 'args': {'city': 'Paris', 'date': '2027-01-02'}})
+        for task in c.tasks:
+            await task
+        self.assertEqual(c.worker[0]['tool']['args'], {'city': 'Paris', 'date': 'today'})
+        self.assertEqual(c.worker[0]['tool']['full']['city'], 'Paris')
+
+    async def test_an_invalid_call_gets_an_error_so_the_answer_does_not_hang(self):
+        c = self.conn('base')
+        await c.on_lane({'op': 'stream_tool', 'name': 'open_door', 'args': {}})
+        self.assertEqual(c.worker[0]['tool']['full']['status'], 'error')
+
+
 if __name__ == '__main__':
     unittest.main()
