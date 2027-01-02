@@ -25,8 +25,10 @@ import numpy as np
 import answer_check as AC
 
 FRAME = 512                          # samples per microphone packet
-STOP_S = 1.5                         # silent this long after the user began to say "stop"
+STOP_S = 1.0                         # silent this long after the user began to say "stop"
+SWITCH_S = 1.2                       # the same when the user asks something else
 SLOW_S, LATE_S = 3.0, 8.0            # first audio after the question: a remark, a failure
+GAP_S = 0.5                          # silence inside an answer: a remark
 TRAINS, RAIN = AC.QUESTIONS['trains'], AC.RAIN_QUESTION
 FRANCE = ('What is the capital city of France?', 'paris', None)
 BRAKES = ('How do trains stop?', 'brake brakes braking friction slow slows slowing speed wheels energy', None)
@@ -96,7 +98,7 @@ def noise():
 class Client:
     def __init__(self, ws):
         self.ws, self.events, self.mic, self.play = ws, [], bytearray(), []
-        self.on = True
+        self.on, self.told = True, set()
 
     async def receive(self):
         async for m in self.ws:
@@ -165,6 +167,30 @@ class Client:
     def heard(self, since):
         return ' | '.join(d['text'] for d in self.events if d['t'] > since and d['type'] == 'user')
 
+    def gap(self, old=()):
+        """The longest silence inside an answer."""
+        p = [x for x in self.play if x[2] not in old]
+        return max([b[0] - a[1] for a, b in zip(p, p[1:]) if a[2] == b[2]] or [0])
+
+    def leaks(self):
+        """Text or sound of an answer after it was cancelled."""
+        gone, bad, last = set(), [], None
+        for d in self.events:
+            r = d.get('response_id')
+            if d['type'] in ('partial', 'reply', 'stream_audio'):
+                if r in gone:
+                    bad.append(f'{d["type"]} of the cancelled answer {r}')
+                last = r
+            elif d['type'] == 'cancel' and last is not None:
+                gone.add(last)
+        new = sorted(set(bad) - self.told)
+        self.told |= set(new)
+        return new
+
+    def reaction(self, began):
+        """Seconds from the user's first sound to the server's cancel."""
+        return next((d['t'] - began for d in self.events if d['type'] == 'cancel' and d['t'] > began), None)
+
     async def finished(self, timeout=40):
         """Until the current answer has been written and played, plus a second of silence."""
         last = lambda: max([d['t'] for d in self.events if d['type'] in ('partial', 'stream_audio', 'tool')] or [0])
@@ -172,19 +198,29 @@ class Client:
             last(), self.play[-1][1] if self.play else 0) > 2.0, timeout)
 
 
-async def start_answer(c, clips, least_s=1.0):
-    """Ask about trains and wait until Aiden has been audible for a second."""
-    t = time.monotonic()
-    await c.say(clips['trains'])
-    n = len(c.play)
-    if not await c.until(lambda: c.play[n:] and time.monotonic() > c.play[n][0] + least_s and c.audible(), 15):
-        return f'Aiden did not answer the question about trains ({c.text(t)}), so nothing could be interrupted'
+async def start_answer(c, clips, least_s=1.0, left_s=0.8):
+    """Ask about trains and wait until Aiden has been audible for a second and has more to say.
+
+    With less than `left_s` of sound left, it would fall silent by itself and prove nothing."""
+    for _ in range(2):
+        t, n = time.monotonic(), len(c.play)
+        await c.say(clips['trains'])
+        ready = lambda: (c.play[n:] and time.monotonic() > c.play[n][0] + least_s
+                         and c.play[-1][1] - time.monotonic() > left_s)
+        over = lambda: any(d['type'] == 'generation_done' and d['t'] > t for d in c.events) and not c.audible()
+        await c.until(lambda: ready() or over(), 25)
+        bad = [p for x in c.text(t) for p in AC.problems(x, TRAINS[1], complete=False)]
+        if bad and not bad == ['off topic']:     # the first words need not name the subject
+            return f'the answer to be interrupted was wrong: {c.text(t)}: {"; ".join(bad)}'
+        if ready():
+            return None
+    return f'Aiden never spoke long enough about trains ({c.text(t)}), so nothing could be interrupted'
 
 
 async def silent_after(c, began, ended, old, wait_s=6.0):
     """After "stop": quiet soon, and nothing new at all."""
     await asyncio.sleep(max(0, ended + wait_s - time.monotonic()))
-    bad = []
+    bad = ['the command did not stop anything'] if c.reaction(began) is None else []
     last = max([b for _a, b, _r in c.play] or [0])
     if last > began + STOP_S:
         bad.append(f'still audible {last - began:.1f} s after the command began')
@@ -221,10 +257,16 @@ async def answer(c, ended, question, spans, old, reaction=0.0):
 
 
 async def scenarios(c, clips, only=None):
-    def report(name, bad, detail, delay=None):
-        status = 'FAIL' if bad else 'WARN' if delay is not None and delay > SLOW_S else 'PASS'
+    def report(name, bad, detail, delay=None, began=None, old=()):
+        react = None if began is None else c.reaction(began)
+        bad = bad + c.leaks()
+        gap = c.gap(old) if delay is not None else 0
+        if gap > GAP_S:
+            detail += f', silence of {gap:.2f} s inside the answer'
+        status = 'FAIL' if bad else 'WARN' if delay is not None and (delay > SLOW_S or gap > GAP_S) else 'PASS'
         results.append({'name': name, 'status': status, 'problems': bad, 'detail': detail,
-                        'first_audio_s': None if delay is None else round(delay, 2)})
+                        'first_audio_s': None if delay is None else round(delay, 2), 'longest_gap_s': round(gap, 2),
+                        'reaction_s': None if react is None else round(react, 2)})
         print(f'[{status}] {name}: {"; ".join(bad) + " | " if bad else ""}{detail}', flush=True)
 
     def quiet_after(t):
@@ -238,9 +280,9 @@ async def scenarios(c, clips, only=None):
         began, ended = await c.say(clips[name])
         bad = await silent_after(c, began, ended, old)
         report(f'"{clips[name]["text"]}"', bad,
-               f'heard as "{c.heard(began)}", silent {max(0, quiet_after(began)):.1f} s after the command began')
+               f'heard as "{c.heard(began)}", silent {max(0, quiet_after(began)):.2f} s after the command began', began=began)
 
-    async def question(name, clip_names, pauses, wanted, interrupt, reaction=STOP_S):
+    async def question(name, clip_names, pauses, wanted, interrupt, reaction=SWITCH_S):
         bad = await start_answer(c, clips) if interrupt else ''
         if bad:
             return report(name, [bad], '')
@@ -254,7 +296,8 @@ async def scenarios(c, clips, only=None):
         if interrupt and (not late or max(late) > spans[0][0] + reaction or len(late) > len(stopped)):
             bad.append(f'the old answer went on for {max(late or [0]) - spans[0][0]:.1f} s')
         report(name, bad, f'heard as "{c.heard(spans[0][0])}", answer {texts}, first audio '
-               f'{"never" if delay is None else f"{delay:.2f} s"} after the question', delay)
+               f'{"never" if delay is None else f"{delay:.2f} s"} after the question', delay,
+               spans[0][0] if interrupt else None, old)
 
     async def after_stop():
         bad = await start_answer(c, clips)
@@ -264,25 +307,32 @@ async def scenarios(c, clips, only=None):
         await asyncio.sleep(2.5)
         await question('Stop, then a question', ['rain'], [], RAIN, False)
 
-    async def ignored(name, clip):
+    async def ignored(name, clip, at_end=False):
         bad = await start_answer(c, clips)
         if bad:
             return report(name, [bad], '')
-        old, (began, ended) = c.ids(), await c.say(clip)
-        await asyncio.sleep(1.5)
-        went_on = c.audible() or quiet_after(ended) > 0.5
+        old = c.ids()
+        if at_end:                               # the transcript comes when Aiden has just finished
+            n = len(c.events)
+            await c.until(lambda: any(d['type'] == 'generation_done' for d in c.events[n - 3:]), 30)
+            await asyncio.sleep(max(0, c.play[-1][1] - 0.6 - time.monotonic()))
+        began, ended = await c.say(clip)
+        await asyncio.sleep(3.0)
         await c.finished()
         new = c.text(began, old)
-        report(name,
-               ([] if went_on else ['Aiden stopped']) + ([f'answered it: {new}'] if new else []), f'heard as "{c.heard(began)}"')
+        whole = next((d['text'] for d in reversed(c.events) if d['type'] == 'reply'), '')
+        bad = ['Aiden stopped'] if c.reaction(began) is not None else []
+        bad += [f'answered it: {new}'] if new else AC.problems(whole, TRAINS[1])
+        report(name, bad, f'heard as "{c.heard(began)}", the answer went on: {whole!r}')
 
     plan = [(f'"{k}"', lambda k=k: command(k)) for k in STOPS if k in clips] + [
         ('"How do trains stop?"', lambda: question('"How do trains stop?"', ['trains_stop'], [], BRAKES, False)),
         ('Stop and a question', lambda: question('"Actually, stop!" + rain question', ['actually_stop', 'rain'], [0.6], RAIN, True)),
-        ('New question', lambda: question('Interrupted with a new question', ['france'], [], FRANCE, True, reaction=1.8)),
+        ('New question', lambda: question('Interrupted with a new question', ['france'], [], FRANCE, True)),
         ('Stop, then a question', after_stop),
         ('Pause inside a question', lambda: question('Pause inside a question', ['part1', 'part2'], [0.8], RAIN, False)),
         ('Yeah', lambda: ignored('"Yeah, okay." is no interruption', clips['yeah'])),
+        ('Yeah at the end', lambda: ignored('"Yeah, okay." as Aiden finishes', clips['yeah'], True)),
         ('Noise', lambda: ignored('A noise is no interruption', {'samples': noise()}))]
     plan = [(k, run) for k, run in plan if only is None or k in only]
     for name, run in plan:
@@ -294,6 +344,7 @@ async def scenarios(c, clips, only=None):
         except Exception as e:                   # a mistake here says nothing about Aiden
             traceback.print_exc()
             report(name, [f'the test itself failed: {type(e).__name__}: {e}'], '')
+        c.events.append({'type': 'scenario_end', 'text': name, 't': time.monotonic()})
         await c.ws.send_json({'type': 'stop'})
         await asyncio.sleep(1.5)
 
@@ -308,6 +359,7 @@ async def main(cfg):
         c = Client(ws)
         tasks = [asyncio.ensure_future(c.receive()), asyncio.ensure_future(c.microphone())]
         await asyncio.sleep(1.0)
+        c.events.append({'type': 'clock', 't': time.monotonic()})
         await scenarios(c, cfg['clips'], cfg.get('only'))
         c.on = False
         await ws.close()

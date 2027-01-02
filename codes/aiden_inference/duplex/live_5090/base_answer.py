@@ -10,6 +10,7 @@ pauses between two layers whenever the next thinker step is due (see rt_sync.Gap
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
@@ -29,6 +30,7 @@ HOLD_WORDS = 3                   # of an answer with facts from a tool, see `_ac
 UNSURE = '... sorry, I am not sure about that number.'
 WORD = re.compile(r'\s*\S+')
 MARKUP = re.compile(r'[*#`_~|]+')
+SENTENCES = re.compile(r'.*[.!?]["\')\]]*(?=\s|$)', re.S)
 
 
 class Cancelled(Exception):
@@ -60,6 +62,8 @@ class BaseAnswer:
         self.gaps, self.running = None, None
         for layer in getattr(model.model, 'layers', ()):
             layer.register_forward_pre_hook(lambda *_: self._between())
+        # 0: write "[interrupted by user]" into the history, as before. Aiden then says it aloud.
+        self.note_interruptions = os.environ.get('AIDEN_INTERRUPTION_NOTE', '1') != '0'
         self.ms = deque(maxlen=600)          # time of each token
         self.stats = {'answers': 0, 'guard_retries': 0, 'guard_fallbacks': 0}
         self.reset()
@@ -69,6 +73,7 @@ class BaseAnswer:
         with self.lock:
             self.messages, self.points = [], ([self.persona] if self.persona else [])
             self.draft, self.waiting_tool, self.version = None, None, 0
+            self.note = ''                   # about a cut-off answer, for the next question
 
     def _ids(self, text):
         return [int(i) for i in self.tok(text, add_special_tokens=False)['input_ids']]
@@ -86,7 +91,8 @@ class BaseAnswer:
             return
         with self.lock:
             self._stale_results()
-            self.messages.append(self._message('user', text, asked=True))
+            note, self.note = self.note, ''
+            self.messages.append({**self._message('user', note + text, asked=True), 'text': text, 'note': note})
             self._trim()
             self.waiting_tool = None
             self._new_draft()
@@ -155,8 +161,28 @@ class BaseAnswer:
             self.version += 1                # a step in progress sees this and drops its result
             open_question = self.draft is not None or self.waiting_tool is not None
             self.draft, self.waiting_tool = None, None
-            if heard or open_question:
+            if not heard and not open_question:
+                return
+            if not self.note_interruptions:
                 self.messages.append(self._message('assistant', harness.interrupted(heard)))
+                return
+            self._forget_cut_answer(heard)
+
+    def _forget_cut_answer(self, heard):
+        """The model copies its own earlier answers: a marker in them, or the habit of ending
+        in the middle of a sentence. So only whole sentences stay, and what happened is told
+        with the next question, in the block that the persona prompt describes as not spoken."""
+        at = max((i for i, m in enumerate(self.messages) if m.get('asked')), default=None)
+        if at is None:
+            return
+        asked = self.messages[at]['text']
+        whole = SENTENCES.match(heard)
+        if whole:
+            self.messages.append(self._message('assistant', whole.group(0).strip()))
+        elif not self.messages[-1].get('envelope'):      # found facts stay, for a follow-up question
+            del self.messages[at:]
+        self.note = ('<ctx>\nnote: the user interrupted your answer to "%s"%s\n</ctx>\n'
+                     % (asked, f' after you said "{heard}"' if heard else ' before you said anything'))
 
     def withdraw(self):
         """The user goes on with the last question: forget it, the complete one follows."""
@@ -165,6 +191,7 @@ class BaseAnswer:
             self.draft, self.waiting_tool = None, None
             asked = [i for i, m in enumerate(self.messages) if m.get('asked')]
             if asked:
+                self.note = self.messages[asked[-1]].get('note', '')
                 del self.messages[asked[-1]:]
 
     def finished(self):

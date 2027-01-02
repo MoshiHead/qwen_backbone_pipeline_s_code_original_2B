@@ -366,6 +366,8 @@ class NativeConnection:
     barge_in_words = 3               # AIDEN_BARGE_IN_WORDS
     join_s = 8.0                     # AIDEN_JOIN_SPEECH_S
     hold_audio = True                # AIDEN_HOLD_WHILE_TALKING
+    ignore_nods = True               # AIDEN_IGNORE_NODS
+    barge_in_check_s = 0.19          # AIDEN_BARGE_IN_CHECK_S
     question = None                  # the last request, until its answer has been played
     last_pcm_at = 0.0
     spoken_text = ''                 # of the answer that is being played
@@ -650,6 +652,7 @@ class NativeConnection:
             'has_words': False,      # the speech recognition has found at least one word
             'cut': False,            # this utterance has already silenced Aiden
             'prefix': '',            # the unanswered request that this utterance continues
+            'over': bool(getattr(self, 'streaming', False)),     # it began while Aiden was audible
         }
         self.utterances[rev] = st
         self.final_order.append(rev)
@@ -733,6 +736,8 @@ class NativeConnection:
         self.barge_in_words = int(env('AIDEN_BARGE_IN_WORDS', '3'))
         self.join_s = float(env('AIDEN_JOIN_SPEECH_S', '8'))
         self.hold_audio = env('AIDEN_HOLD_WHILE_TALKING', '1') != '0'
+        self.ignore_nods = env('AIDEN_IGNORE_NODS', '1') != '0'
+        self.barge_in_check_s = max(0.1, float(env('AIDEN_BARGE_IN_CHECK_S', '0.19')))
         self.question = None
         self.held = deque()          # events of an answer that waits until the user is quiet
 
@@ -771,6 +776,11 @@ class NativeConnection:
             if (getattr(self, 'streaming', False) and not partial_fed and
                     (TC.is_backchannel(text) or TC.is_echo(text, self.spoken_text))):
                 return '', cleared               # "yeah", or Aiden's own voice: it goes on
+            if (self.ignore_nods and not partial_fed and not st['cut'] and self.question is None
+                    and not getattr(self, 'streaming', False)
+                    and (TC.asks_nothing(text, st['over'], self.spoken_text)
+                         or st['over'] and TC.is_echo(text, self.spoken_text))):
+                return '', cleared               # the same, but Aiden has finished meanwhile
             if self._answer_open():
                 await self._replace_answer(st)
                 cleared = True
@@ -925,7 +935,11 @@ class NativeConnection:
         # corpus commits words ~0.6 s after they are spoken; waiting for the
         # endpoint feeds the thinker words after it already decided the floor).
         if self.in_utt and (self.partial_task is None or self.partial_task.done()):
-            if len(self.pcm) - self.partial_bytes_done >= int(0.38 * RATE * 2):
+            # Over Aiden's voice the words are checked twice as often, so that it stops sooner.
+            st = self.utterances.get(self.asr_rev)
+            hurry = self.partial_bytes_done and getattr(self, 'streaming', False) and st and not st['cut']
+            every = min(0.38, self.barge_in_check_s) if hurry else 0.38
+            if len(self.pcm) - self.partial_bytes_done >= int(every * RATE * 2):
                 self.partial_bytes_done = len(self.pcm)
                 self.partial_task = self.spawn(
                     self._partial_asr(bytes(self.pcm), self.asr_rev))

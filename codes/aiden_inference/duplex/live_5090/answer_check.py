@@ -64,6 +64,8 @@ def problems(text, topic='', expect_numbers=None, started_s=None, asked=True, co
         out.append('begins in the middle of a sentence')
     if complete and w and w[-1] in HANGING and not re.search(r'\d\W*$', text):
         out.append(f"ends in the middle of a sentence ('... {w[-1]}')")
+    if re.search(r'[\[\]<>{}]|interrupted by', text):
+        out.append('says an internal note')
     if loops(text):
         out.append('repeats itself')
     return out

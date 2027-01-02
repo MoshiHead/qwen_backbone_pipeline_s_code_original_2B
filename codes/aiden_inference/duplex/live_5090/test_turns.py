@@ -18,6 +18,7 @@ from unittest import mock
 
 import numpy as np
 
+import answer_check as AC
 import native_stream as NS
 import turn_control as TC
 
@@ -320,6 +321,36 @@ class TurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(idle.heard(), [])
         self.assertEqual(idle.sent, ['stop'])
 
+    async def test_yeah_as_aiden_finishes(self):
+        """GPU run: the transcript came 0.4 s after Aiden's last word, and Aiden answered it."""
+        topic = 'Describe trains.'
+        script = [('say', topic), ('until_heard', 0.3), ('say', 'Yeah, okay.'), ('quiet', 3)]
+        new, old, long = await asyncio.gather(
+            Scene(script, pieces=2).run(), Scene(script, {'AIDEN_IGNORE_NODS': '0'}, pieces=2).run(),
+            Scene(script, pieces=8).run())
+        self.assertLess(new.play[-1][1], new.said_by() + 0.6, 'Aiden must be silent when the transcript comes')
+        self.assertEqual(new.heard(), [topic])
+        self.assertEqual(new.sent, ['words_final'])
+        self.assertEqual(old.heard(), [topic, 'Yeah, okay.'])
+        self.assertEqual((long.heard(), len(long.play)), ([topic], 8))
+
+    async def test_a_breath_heard_as_yeah_is_not_part_of_the_question(self):
+        new, old = await asyncio.gather(
+            *(Scene([('say', 'Yeah.'), ('quiet', 0.7), ('say', TRAINS), ('quiet', 3)], env).run()
+              for env in ({}, {'AIDEN_IGNORE_NODS': '0'})))
+        self.assertEqual(new.heard(), [TRAINS])
+        self.assertEqual(new.sent, ['words_final'])
+        self.assertEqual(old.heard(), ['Yeah. ' + TRAINS])
+
+    async def test_the_words_are_checked_twice_as_often_over_aidens_voice(self):
+        async def reaction(env):
+            scene = await Scene([('say', TRAINS), ('until_heard',), ('say', 'Stop it now', 0.9), ('quiet', 1)], env).run()
+            return next(e['t'] for e in scene.events if e['type'] == 'cancel') - scene.spoken[-1][2]
+        # "Stop" can be heard after 0.3 s. Checks: 0.13, 0.32, 0.51 s and 0.13, 0.51 s, plus 0.06 s of work
+        new, old = await asyncio.gather(reaction({}), reaction({'AIDEN_BARGE_IN_CHECK_S': '0.38'}))
+        self.assertLess(new, 0.5)
+        self.assertGreater(old, new + 0.1)
+
     async def test_a_noise_does_not_lose_the_question(self):
         """The thinker takes a cough for speech and cancels an answer nobody has heard yet."""
         scene = Scene([('say', TRAINS), ('quiet', 1.45), ('noise', 0.45), ('quiet', 4)])
@@ -367,6 +398,19 @@ class PhraseTest(unittest.TestCase):
             self.assertTrue(TC.wants_floor(s, said), s)
         for s in ('Yeah', 'Oh', 'Okay, great', 'I see', 'a wonderful way', 'What', 'Yet, oh.', ''):
             self.assertFalse(TC.wants_floor(s, said), s)
+
+    def test_yeah_is_an_answer_only_to_a_question(self):
+        fact, offer = 'Trains run on rails.', 'I can look that up. Would you like me to?'
+        for s, over, said, nothing in (('Yeah, okay.', True, fact, True), ('Yeah, okay.', True, offer, False),
+                                       ('Yes.', False, offer, False), ('Yes.', False, 'Let me know if you need more.', False),
+                                       ('Yeah.', False, '', True), ('Yeah.', False, fact, True),
+                                       ('Great, thanks.', False, fact, False), ('Really?', False, fact, False),
+                                       ('No.', False, fact, False), ('Okay, why?', True, fact, False)):
+            self.assertEqual(TC.asks_nothing(s, over, said), nothing, (s, said))
+
+    def test_an_internal_note_fails_the_answer_check(self):
+        for s in ('I know that [interrupted by user]', 'I know that trains are [interrupted by', '<ctx> Trains run.'):
+            self.assertTrue(AC.problems(s, 'trains', complete=False), s)
 
     def test_ordinary_sentences(self):
         for s in ('How do trains stop?', 'Why did the train stop?', 'What does a stop sign look like?',

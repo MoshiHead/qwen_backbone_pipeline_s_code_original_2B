@@ -25,6 +25,9 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | A new question replaces the current answer (row 26) | `AIDEN_INTERRUPT=queue` |
 | Interrupting by the first recognised words (row 26) | `AIDEN_BARGE_IN_WORDS=0` |
 | Rows 24 to 26 together | all five settings above |
+| Telling the base model about an interruption in a note instead of a marker in its own answer (row 27) | `AIDEN_INTERRUPTION_NOTE=0` |
+| Not answering "yeah, okay" when Aiden has just finished, and not answering a lone "yeah" (row 28) | `AIDEN_IGNORE_NODS=0` |
+| Checking the words twice as often over Aiden's voice (row 29) | `AIDEN_BARGE_IN_CHECK_S=0.38` |
 
 ## Root causes and corrections
 
@@ -56,6 +59,9 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | 24 | "Actually, stop!" was answered: "I apologize, but I don't have a human body ..." | Third GPU run (RTX 5090, base backend), server log. Nothing in the code knew a spoken stop; only the button existed | A message that is only a command to stop does what the Stop button does, and nothing is asked. Followed by a request, only the request is answered. The command must be the whole sentence, so "How do trains stop?" stays a question | `L/turn_control.py` `split_stop`, `L/native_stream.py` `_take_turn` |
 | 25 | One request became two, and Aiden began to answer the first half while the user went on | Same log: the recording has a pause of 0.58 s, an utterance ends after 0.56 s | The limit stays, a longer one would delay every answer. If the user goes on before Aiden is audible (or within 0.4 s of its first sound), the first half is withdrawn from both memories and the complete request is asked. An answer that becomes ready while the user speaks waits; it is dropped if words follow, and starts if it was only a noise | `L/native_stream.py` `_continues`, `_release_held`, `_user_talking`; `L/stream_worker_2b.py` `stop_reply(withdraw)`, `L/base_answer.py` `withdraw` |
 | 26 | A question asked during an answer waited until that answer was finished: first audio 10.96 s after the question | Same log. `ask_writer` put it into `next_question` | The current answer is cancelled first, with its text, audio and search. This happens with the first recognised words, not only when the thinker yields. "Yeah", "okay", a noise, and Aiden's own words from a loudspeaker do not interrupt | `L/native_stream.py` `_replace_answer`, `_barge_in`; `L/turn_control.py` `wants_floor`; `L/voice_worker.py` |
+| 27 | After an interruption Aiden said "I know that [interrupted by user]" | Fourth GPU run: 8 of the 10 answers about trains. The code wrote the marker "[interrupted by user]" into the base model's memory of its own answer, and the model copied it. Reproduced on a CPU with the real weights. Without the marker it copied the habit of ending in the middle of a sentence ("I don't have a human body or") | Only whole sentences of a cut answer stay in the memory. That it was interrupted, and where, is told with the next question, in the `<ctx>` block that the persona prompt describes. Search results stay, for follow-up questions. An answer with an internal note now fails every test | `L/base_answer.py`, `L/answer_check.py` |
+| 28 | "Yeah, okay." was answered: "Okay, I'm here to help. What would you like to know?" | Same run. The rule looked at whether Aiden was speaking when the transcript arrived, 0.4 s after its last word. Also, a breath in the recording was heard as "Yeah." and became part of the question, which made the answer worse | What counts is whether Aiden was audible when the user began. A lone "yeah" or "okay" later on gets no answer either, unless Aiden has just asked or offered something | `L/turn_control.py`, `L/native_stream.py` |
+| 29 | Aiden spoke on for 0.6 to 1.0 s after a spoken interruption | Same run. The words were checked every 0.38 s. Real recordings through Moonshine: the command is recognised after 0.35 instead of 0.54 s in 11 of 14, never later, and "Yeah, okay." and a noise still do not interrupt | Checked every 0.19 s while Aiden is audible and has not been silenced yet. "Cancel" and "cancelled" are enough on their own. This is more work for the GPU; whether the steps stay under 80 ms has to be measured there | `L/native_stream.py`, `L/turn_control.py` |
 
 ## The base answer backend (`AIDEN_ANSWER_BACKEND=base`)
 
@@ -81,15 +87,15 @@ Base: commit `07aa77d`. No model was retrained and no checkpoint was changed.
 | `L/tts_fast.py` | Copied from the old repository unchanged |
 | `L/speech_gate.py` | Copied from the old repository. Change: uses the `silero-vad` package when `faster-whisper` is absent |
 | `L/kv_cache.py` | New. Cheap restore points of the model's memory (rows 21 and 23) |
-| `L/answer_check.py` | New. The questions and rules for a good answer, used by the tests and the notebook (row 22) |
-| `L/base_answer.py` | New. The base answer backend (row 23); taking back an unfinished question (row 25) |
-| `L/turn_control.py` | New. Text rules: is this a command to stop, an interruption, only agreement, or an echo? (rows 24 to 26) |
+| `L/answer_check.py` | New. The questions and rules for a good answer, used by the tests and the notebook (rows 22 and 27) |
+| `L/base_answer.py` | New. The base answer backend (row 23); taking back an unfinished question (row 25); memory of interrupted answers (row 27) |
+| `L/turn_control.py` | New. Text rules: is this a command to stop, an interruption, only agreement, or an echo? (rows 24 to 26, 28 and 29) |
 | `L/test_turns.py` | New. Timed conversations against the real connection code, and the phrases. The same scenarios must fail with the new settings off |
 | `L/turn_check.py` | New. The same scenarios spoken to the running server with recordings, for a GPU run (notebook, Section 14c) |
 | `L/test_realtime_fixes.py` | New. Tests for the corrections, without GPU or models |
 | `L/test_native_transcript.py` | Five tests added for the server's side of row 23. One test changed for row 25 (two halves are now asked as one question), and one added that keeps the old result with the settings off |
 | `L/stream_worker_2b.py` | Rows 1 to 6, 8 to 10, 13, 15, 17 to 21, 23 and 25. The log line now has p50, p95, late steps, lost microphone frames and first-audio delay. A second line (`[stream] answers`) has the step times during answers, with and without waiting |
-| `L/native_stream.py` | Rows 9 to 11, 17 and 23 to 26; `/health` reports the voice and the LoRA merge |
+| `L/native_stream.py` | Rows 9 to 11, 17, 23 to 26, 28 and 29; `/health` reports the voice and the LoRA merge |
 | `L/voice_worker.py` | Row 12. Interim transcripts now say whether there was speech at all (row 26) |
 | `L/server.py` | Row 14 |
 | `run_server.sh`, `setup_venv.sh`, `download_models.sh`, `run_model.sh` | Row 16, the second environment (`.venv-tts`) and the Qwen3-TTS download |
@@ -135,12 +141,15 @@ A short "user is speaking" signal before a typed interruption was tried in a rep
 | `AIDEN_HOLD_WHILE_TALKING` | `1` | An answer does not start while the user speaks; `0` = it does |
 | `AIDEN_INTERRUPT` | `replace` | A new question cancels the current answer; `queue` = it waits, as before |
 | `AIDEN_BARGE_IN_WORDS` | `3` | Recognised words that silence Aiden. Two are enough for a question ("what is"), one for "actually", "wait", "no"; `0` = only the thinker's YIELD and complete utterances interrupt |
+| `AIDEN_BARGE_IN_CHECK_S` | `0.19` | Seconds of speech between two checks for these words; `0.38` = as before |
+| `AIDEN_IGNORE_NODS` | `1` | "Yeah", "okay" get no answer unless Aiden asked something; `0` = only while Aiden is still speaking |
+| `AIDEN_INTERRUPTION_NOTE` | `1` | `base` only: see row 27; `0` = the marker in the history, as before |
 
 ## What has been checked
 
 | Check | How | Result |
 |---|---|---|
-| New tests (`test_realtime_fixes.py`) | no model; each of rows 18 to 23 has tests, and the one for row 21 also shows that it fails with the old behaviour | 69 of 69 pass |
+| New tests (`test_realtime_fixes.py`) | no model; each of rows 18 to 23 has tests, and the one for row 21 also shows that it fails with the old behaviour | 72 of 72 pass |
 | Existing tests | no model | `test_runtime_fixes` 19, `test_native_transcript` 18 (6 of them new), `test_transcript_stream` 16 pass. `test_live_session` (11 failures) and `test_page_runtime` (1) fail exactly as in `07aa77d` |
 | LoRA merge | real weights, CPU | 45 of 45 word choices identical; 98.5 % identical choices over the whole prompt |
 | Voice understandable | real Qwen3-TTS in `speech_worker.py`, CPU, one sentence in 5 pieces | word error rate 0.00 (Moonshine) |
@@ -161,12 +170,14 @@ Base answer backend (row 23), all on a CPU with the real weights, simulated time
 | The real step loop and writer threads together, one step stretched to 6 s | same words with and without pauses inside a token (9 pauses); Stop works; no word afterwards |
 | Who started the replies | the thinker every time, the 1.5 s timeout never |
 
-Stop, interruptions and pauses (rows 24 to 26). **None of this has run on a GPU yet.**
+Stop, interruptions and pauses (rows 24 to 29), all on a CPU. For the GPU see "Fourth run" below.
 
 | Check | How | Result |
 |---|---|---|
-| `test_turns.py` | real connection code, timed speech, simulated recogniser and worker; with and without a thinker that yields by itself | 12 of 12 pass. With the new settings off, only "How do trains stop?" passes, and the interruption with a new question if the thinker yields |
-| `turn_check.py` on the real server | 12 spoken scenarios, two Windows voices; real Moonshine and Silero results, recorded before and replayed with the 0.12 s delay of the GPU run, because recognition takes 3.7 s per sentence on this CPU; stand-in worker | 24 of 24 pass; silent 0.6 to 1.0 s after the command began. With the new settings off (one voice), 9 of 12 fail |
+| `test_turns.py` | real connection code, timed speech, simulated recogniser and worker; with and without a thinker that yields by itself | 17 of 17 pass. With the new settings off, only "How do trains stop?" passes, and the interruption with a new question if the thinker yields |
+| `turn_check.py` on the real server, rows 24 to 26 | 12 spoken scenarios, two Windows voices; real Moonshine and Silero results, recorded before and replayed with the 0.12 s delay of the GPU run, because recognition takes 3.7 s per sentence on this CPU; stand-in worker | 24 of 24 pass; silent 0.6 to 1.0 s after the command began. With the new settings off (one voice), 9 of 12 fail |
+| The same, rows 24 to 29, stricter rules | 13 scenarios (new: "Yeah, okay." as Aiden finishes); the interrupted answer is checked too, and Aiden must be audible when the command comes | 26 of 26 pass; silent 0.46 to 0.65 s after the command began. With `AIDEN_IGNORE_NODS=0` the new scenario fails. Applied to the texts of the fourth GPU run, the new rules flag all 8 bad answers |
+| Base model alone, real weights (row 27) | the question about trains, interrupted eight times in a row after 3 to 10 words, then asked again; then France | no marker and no broken sentence; the ninth answer is two complete sentences about trains, then "The capital city of France is Paris.". With `AIDEN_INTERRUPTION_NOTE=0` the marker comes back from the fourth time on |
 | Real thinker and base model, slow motion on a CPU, base model one token every third step | "Can you explain", a pause, "how rain forms?" | the first draft ("I'd be happy to explain something") is withdrawn; then "Rain forms when water vapor in the air cools down ..." |
 | | "Actually, stop!" in the middle of that answer | no word in the following 69 steps, in which the next question is also spoken |
 | | then "What is the capital city of France?" | "The capital city of France is Paris." |
@@ -177,14 +188,17 @@ Stop, interruptions and pauses (rows 24 to 26). **None of this has run on a GPU 
 
 Third run, commit `c4a7ca3`, rows 1 to 23: with the base model all four questions were answered on topic and none too early; during answers a step took 55 ms (median) and 64 ms (95 %), and none of 1,206 steps exceeded 80 ms; 11.7 to 12.1 GB of GPU memory. First audio 2.4 to 3.0 s after the question, 7.9 s with a web search, 11.0 s after "Actually, stop! Can you explain how rain forms?" (rows 24 to 26). The thinker alone answered one of four on topic.
 
-**Not run on a GPU yet:** rows 24 to 26. Section 14c of the notebook runs the spoken scenarios there.
+Fourth run, commit `5d8a388`, rows 1 to 26, Section 14c: all commands were recognised and silenced Aiden after 0.4 to 1.0 s, none was answered, no text or sound of a cancelled answer followed, and split questions were joined. The script reported 11 of 12 passed, but 8 of the 10 interrupted answers contained "[interrupted by user]" (row 27), and "Yeah, okay." was answered (row 28). Steps during answers 56 ms (median) and 65 ms (95 %), none of 1,135 above 80 ms; 11.7 GB when ready. First audio 2.6 to 3.2 s after the question; silences of up to 1.18 s inside answers.
+
+**Not run on a GPU yet:** rows 27 to 29. Section 14c of the notebook runs the spoken scenarios there.
 
 ## Known limits
 
 * The thinker is an early checkpoint. It still makes wrong statements, leaves words out and starts sentences badly. It also keeps talking after the answer is complete, until it repeats itself (row 19). The first answer of a conversation is usually better than the following ones.
 * A message typed while Aiden speaks stops the reply but was answered in only one of three replays: the thinker reacts to the sound of a voice. Speaking, or typing after the reply, avoids this.
 * With `qwen3tts` the thinker does not hear the content of its own speech. To hear itself it needs a voice within about 0.3 s, or training with longer delays.
-* Interruptions are recognised from interim transcripts about every 0.4 s, so Aiden needs 0.6 to 1 s to fall silent. The Stop button is immediate.
+* Interruptions are recognised from interim transcripts about every 0.2 s, so Aiden needs about half a second to fall silent (CPU measurement). The Stop button is immediate.
+* "Yes" after a statement that is no question and no offer gets no answer (row 28).
 * A misheard command is not a command: "Stop" heard as "Stuff" becomes a question.
 * "Stop" in quotes at the end of a request ("What does the red sign say? Stop.") takes the request back.
 * After Stop the thinker forgets the stopped question as well (row 21).

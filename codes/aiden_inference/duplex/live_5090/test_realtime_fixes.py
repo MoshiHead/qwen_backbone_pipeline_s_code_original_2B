@@ -765,7 +765,43 @@ class BaseAnswerTest(unittest.TestCase):
         self.rt.dropping = False                 # a complete new message does this
         self.ask('moon')
         self.assertEqual(self.reply(respond=True), self.script['moon'])
-        self.assertIn('[interrupted by user]', self.rt.writer.messages[1]['text'])
+        prompt = self.rt.tok.decode(self.rt.writer.points[-1][0])
+        self.assertNotIn('[interrupted', prompt, 'the model would say it aloud')
+        self.assertIn('note: the user interrupted your answer to "trains"', prompt)
+
+    def test_only_whole_sentences_of_a_cut_answer_stay(self):
+        """On the GPU, Base copied the marker and unfinished sentences into 8 of 10 later answers."""
+        w = self.rt.writer
+        for heard, kept in (('Trains run on rails. They are', 'Trains run on rails.'), ('Trains are a', None), ('', None)):
+            w.reset()
+            w.question('trains')
+            w.cancel(heard)
+            self.assertEqual([m['text'] for m in w.messages], ['trains', kept] if kept else [])
+            w.question('moon')
+            self.assertEqual(w._turn()[0]['text'], 'moon', 'the note is not part of the question')
+            asked = self.rt.tok.decode(w.messages[-1]['ids'])
+            self.assertIn(f'after you said "{heard}"' if heard else 'before you said anything', asked)
+            w.withdraw()                         # the user had not finished: the note comes again
+            w.question('moon and sea')
+            self.assertIn('interrupted', self.rt.tok.decode(w.messages[-1]['ids']))
+            w.finished()
+            w.question('rain')
+            self.assertNotIn('interrupted', self.rt.tok.decode(w.messages[-1]['ids']), 'told once')
+
+    def test_found_facts_survive_an_interruption(self):
+        w = self.rt.writer
+        w.question('How tall is the Eiffel Tower?')
+        w.tool_pending('web_search')
+        w.tool_result('web_search', {'query': 'x'}, {'status': 'ok', 'answer': 'It is 330 meters tall.'})
+        w.cancel('The Eiffel Tower is')
+        self.assertIn('330 meters', w.messages[-1]['text'])
+
+    def test_the_old_marker_is_still_there_with_the_switch_off(self):
+        w = self.rt.writer
+        w.note_interruptions = False
+        w.question('trains')
+        w.cancel('Trains are a')
+        self.assertEqual(w.messages[-1]['text'], 'Trains are a [interrupted by user]')
 
     def test_an_unfinished_question_is_withdrawn_from_both_memories(self):
         self.script['how rain forms'] = 'Rain forms when water vapor cools.'

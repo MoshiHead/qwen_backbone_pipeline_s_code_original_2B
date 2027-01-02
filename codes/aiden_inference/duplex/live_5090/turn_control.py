@@ -36,6 +36,11 @@ _REQUEST = re.compile(
 _FILLER = frozenset('actually um uh er ah hmm hm so well and but or like okay ok oh'.split())
 _BACKCHANNEL = frozenset('yeah yes yep yup ok okay right sure great nice cool wow oh ah aha uh um hm hmm mhm mm '
                          'huh i see really good true exactly interesting got it thanks'.split())
+# Alone, and not over Aiden's voice, these ask for nothing. "Thanks", "really" or "no" might.
+_NOD = frozenset('yeah yes yep yup ok okay right uh um ah oh hm hmm mhm mm'.split())
+# After such a sentence of Aiden's, "yeah" is an answer.
+_OFFER = re.compile(r"\?|\b(?:let me know|tell me|just (?:ask|say)|(?:if|whether|do|would) you(?:'d| would)? (?:like|want)|"
+                    r"want me to|shall i|should i|i can|i could)\b", re.I)
 # One of these at the start is enough: nobody says "actually" or "wait" just to agree.
 _OPENER = frozenset('actually wait stop no hey but sorry excuse hold hang listen aiden aidan cancel'.split())
 # With one of these, two words are enough. Anything else may be a misheard "yeah, okay".
@@ -101,12 +106,24 @@ def is_backchannel(text):
     return bool(words) and len(words) <= 4 and all(w in _BACKCHANNEL for w in words)
 
 
+def asks_nothing(text, over_aiden, said):
+    """A complete utterance such as "yeah, okay" or a breath taken for "yeah".
+
+    `over_aiden`: it began while Aiden was audible. `said`: the text of Aiden's last answer.
+    It is an answer if Aiden has just asked or offered something. Otherwise it needs none."""
+    last = [s for s in _SENTENCE.split(str(said or '').strip()) if s.strip()][-2:]
+    if any(_OFFER.search(s) for s in last):
+        return False
+    words = plain(text).split()
+    return is_backchannel(text) if over_aiden else 0 < len(words) <= 4 and all(w in _NOD for w in words)
+
+
 def wants_floor(text, spoken, least_words=3):
     """The first words of an utterance, heard while Aiden speaks. Is it an interruption?"""
     words = plain(text).split()
     if not words:
         return False
-    need = 1 if words[0] in _OPENER else min(2, least_words) if words[0] in _ASKING else least_words
+    need = 1 if words[0] in _OPENER or words[0].startswith('cancel') else min(2, least_words) if words[0] in _ASKING else least_words
     return (len(words) >= need
             and not is_backchannel(text) and not is_echo(text, spoken))
 
